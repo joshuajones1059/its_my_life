@@ -1,5 +1,6 @@
 """Offline Pulse Atlas discovery slice. No collector/network access."""
 import csv, hashlib, hmac, io
+from collections.abc import Mapping
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, date, time, timedelta, timezone
@@ -38,15 +39,23 @@ class Reading:
     collected: datetime
 
 @dataclass(frozen=True)
+class MeterHistory:
+    oldest: date
+    latest_collected: datetime
+
+@dataclass(frozen=True)
 class Revision:
     digest: str
     imported_at: datetime
-    readings: object
+    readings: Mapping[tuple[str, datetime], Reading]
+    meters: Mapping[str, MeterHistory]
 
 def load_export(raw, secret, imported_at):
     if imported_at.utcoffset() is None: raise ValueError("offset required")
     if not secret: raise ValueError("meter key required")
     rows={}
+    first_intervals: dict[str, datetime] = {}
+    latest_collections: dict[str, datetime] = {}
     try:
         reader=csv.DictReader(io.StringIO(raw.decode("utf-8-sig"),newline=""),strict=True)
         header=reader.fieldnames or []
@@ -66,11 +75,17 @@ def load_export(raw, secret, imported_at):
                 key=(meter,start)
                 if key in rows: raise ValueError()
                 rows[key]=Reading(abs(val) if val==0 else val,quality,collected)
+                first_intervals[meter] = min(start, first_intervals.get(meter, start))
+                latest_collections[meter] = max(collected, latest_collections.get(meter, collected))
             except (ValueError,InvalidOperation,OverflowError):
                 raise ExportError(f"Invalid or duplicate interval at CSV line {reader.line_num}") from None
     except (UnicodeError,csv.Error):
         raise ExportError("Unreadable CSV export") from None
-    return Revision(hashlib.sha256(raw).hexdigest(),imported_at,MappingProxyType(rows))
+    meters = {
+        meter: MeterHistory(start.astimezone(LOCAL).date(), latest_collections[meter])
+        for meter, start in first_intervals.items()
+    }
+    return Revision(hashlib.sha256(raw).hexdigest(), imported_at, MappingProxyType(rows), MappingProxyType(meters))
 
 class Snapshot:
     def __init__(self): self.current=None; self.error=None

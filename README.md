@@ -30,7 +30,7 @@ Increment 1.2 includes a polar clock, diary, source freshness, measured coverage
 
 ## Verify and review changes
 
-Run `.venv/bin/python -m pytest -q`, `npm test` and `npm run build`. Install Playwright Chromium with `npx playwright install chromium` and run `npm run test:browser` with the synthetic API active. The private view has an offline synthetic smoke test:
+Run `.venv/bin/python -m pytest -q`, `npm test` and `npm run build`. Install Playwright Chromium with `npx playwright install chromium` and run `npm run test:browser` with the synthetic API active. Run `npm run test:browser:private` for the private view. It starts the actual private API on loopback with a synthetic CSV and a temporary SQLite pin database. Set `PULSE_PYTHON` if the project Python is outside your active environment. The private view also has an offline synthetic smoke test:
 
 ```bash
 chrome=$(node --input-type=module -e 'import { chromium } from "playwright"; console.log(chromium.executablePath())')

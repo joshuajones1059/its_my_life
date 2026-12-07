@@ -117,7 +117,7 @@ def create_private_app(*,export,pin_db,password,secret,clock=lambda:datetime.now
         with session_lock:sessions.pop(token,None)
         res.delete_cookie("pulse_session",path="/");return {"ok":True}
     def selection(rev,meter):
-        meters=sorted({m for m,t in rev.readings})
+        meters=sorted(rev.meters)
         if meter is None:return meters[0],meters
         if meter not in meters:raise HTTPException(404,"Unknown meter")
         return meter,meters
@@ -127,7 +127,8 @@ def create_private_app(*,export,pin_db,password,secret,clock=lambda:datetime.now
         rev,mtime,failure=store.refresh()
         meter,meters=selection(rev,meter)
         now=clock();latest=now.astimezone(LOCAL).date()
-        oldest=min(t.astimezone(LOCAL).date() for m,t in rev.readings if m==meter)
+        history = rev.meters[meter]
+        oldest = history.oldest
         day=day or latest
         if not oldest<=day<=latest:raise HTTPException(400,"Day outside available range")
         model=day_model(rev,meter,day,now,known_dst_gaps=known_dst_gaps)
@@ -135,8 +136,12 @@ def create_private_app(*,export,pin_db,password,secret,clock=lambda:datetime.now
         model["comparison"]=matched(model["slots"],previous["slots"])
         model["pins"]=store.pins(meter,model["slots"][0]["utc"],model["slots"][-1]["end_utc"])
         model["oldest"]=oldest.isoformat();model["latest"]=latest.isoformat()
-        model["meters"]=[{"id":m,"label":f"Meter {i+1}"} for i,m in enumerate(meters)]
-        model["source_age_seconds"]=max(0,int((now-mtime).total_seconds()))
+        model["meters"] = [
+            {"id": m, "label": f"Meter {i+1}", "oldest": rev.meters[m].oldest.isoformat()}
+            for i, m in enumerate(meters)
+        ]
+        model["source_collected_at"] = history.latest_collected.isoformat()
+        model["source_age_seconds"] = max(0, int((now - history.latest_collected).total_seconds()))
         model["source_modified"]=mtime.isoformat();model["refresh_error"]=failure
         model["stale"]=bool(failure) or model["source_age_seconds"]>15*3600
         model["historical_count"]=sum(s["quality"]=="ami_historical_15min" for s in model["slots"])
@@ -149,8 +154,7 @@ def create_private_app(*,export,pin_db,password,secret,clock=lambda:datetime.now
             if instant.utcoffset()!=timedelta(0) or instant.isoformat()!=p.utc or instant.minute%15 or instant.second or instant.microsecond:raise ValueError
             if instant+timedelta(minutes=15)>clock():raise ValueError
         except ValueError:raise HTTPException(400,"Invalid elapsed interval anchor") from None
-        oldest = min(t.astimezone(LOCAL).date() for m,t in rev.readings if m==p.meter)
-        if instant.astimezone(LOCAL).date()<oldest:raise HTTPException(400,"Anchor precedes available history")
+        if instant.astimezone(LOCAL).date()<rev.meters[p.meter].oldest:raise HTTPException(400,"Anchor precedes available history")
         if p.tag not in TAGS:raise HTTPException(400,"Invalid tag")
     @app.put("/api/private/pin")
     def pin(p:Pin,req:Request):

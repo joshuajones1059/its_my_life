@@ -18,7 +18,7 @@ function day(date){
  });
  const stats={expected:96,elapsed:96,recorded:95,missing:1,upcoming:0,zero:1,positive:94,kwh:'23.5',peak_kw:'1',peak_utc:slots[0].utc};
  const chapters=['Overnight','Morning','Afternoon','Evening'].map((name,index)=>{const s=slots.filter(x=>x.chapter===index),r=s.filter(x=>x.kwh!==null);return {...stats,name,index,expected:s.length,elapsed:s.length,recorded:r.length,kwh:String(r.reduce((a,x)=>a+Number(x.kwh),0))}});
- return {date,meter:'fixture-meter',revision:'fixture',as_of:'2026-12-07T17:00:00Z',slots,stats,chapters,comparison:{count:95,denominator:96,current:'23.5',prior:'24',percent:'-2.083'},pins,oldest:'2026-12-01',latest:'2026-12-07',meters:[{id:'fixture-meter',label:'Meter 1'}],source_age_seconds:300,source_modified:'2026-12-07T16:55:00Z',refresh_error:null,stale:false,historical_count:0,provisional_count:95};
+ return {date,meter:'fixture-meter',revision:'fixture',as_of:'2026-12-07T17:00:00Z',slots,stats,chapters,comparison:{count:95,denominator:96,current:'23.5',prior:'24',percent:'-2.083'},pins,oldest:'2026-12-01',latest:'2026-12-07',meters:[{id:'fixture-meter',label:'Meter 1',oldest:'2026-12-01'}],source_age_seconds:300,source_collected_at:'2026-12-07T16:55:00Z',refresh_error:null,stale:false,historical_count:0,provisional_count:95};
 }
 const server=createServer(async(req,res)=>{
  const u=new URL(req.url,'http://localhost');const json=(x,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(x))};

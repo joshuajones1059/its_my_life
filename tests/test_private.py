@@ -2,6 +2,7 @@ from datetime import datetime, UTC, date, timedelta
 from decimal import Decimal
 from pathlib import Path
 import csv, io, os
+from shutil import copyfile
 import pytest
 from fastapi.testclient import TestClient
 from pulse_atlas.engine import FIELDS, slots, LOCAL
@@ -10,13 +11,13 @@ NOW=datetime.fromisoformat("2026-12-07T17:00:00+00:00")
 PASSWORD="fixture-only-long-password"
 KEY=b"fixture-only-stable-key-32-bytes!!"
 ORIGIN={"Origin":"http://localhost"}
-def raw(corrected=False):
+def raw(corrected=False, *, collected=NOW):
     stream=io.StringIO();w=csv.DictWriter(stream,fieldnames=FIELDS);w.writeheader()
     for day in (date(2026,3,8),date(2026,11,1),date(2026,11,29),date(2026,12,6)):
         for i,t in enumerate(slots(day)):
             if day==date(2026,12,6) and i==1 and not corrected:continue
             val=Decimal(".25") if day!=date(2026,12,6) or i!=2 or corrected else Decimal(0)
-            w.writerow(dict(zip(FIELDS,("PRIVATE_ACCOUNT","PRIVATE_SERVICE",t.astimezone(LOCAL).isoformat(),(t+timedelta(minutes=15)).astimezone(LOCAL).isoformat(),str(val),NOW.isoformat(),"near_real_time_unverified" if day==date(2026,12,6) else "ami_historical_15min"))))
+            w.writerow(dict(zip(FIELDS,("PRIVATE_ACCOUNT","PRIVATE_SERVICE",t.astimezone(LOCAL).isoformat(),(t+timedelta(minutes=15)).astimezone(LOCAL).isoformat(),str(val),collected.isoformat(),"near_real_time_unverified" if day==date(2026,12,6) else "ami_historical_15min"))))
     return stream.getvalue().encode()
 @pytest.fixture
 def env(tmp_path):
@@ -80,3 +81,40 @@ def test_pins_private_persistent(env):
         assert d["pins"][0]["id"]==a
         assert c.request("DELETE","/api/private/pin",json=p,headers=h).status_code==200
         assert c.get("/api/private/day?day=2026-12-06").json()["pins"]==[]
+
+
+def test_freshness_survives_touch_copy_and_invalid_replacement(env, tmp_path):
+    export, db, app = env
+    collected = NOW - timedelta(days=3)
+    export.write_bytes(raw(collected=collected))
+    os.utime(export, (collected.timestamp(), collected.timestamp()))
+    with TestClient(app(), base_url="http://localhost") as client:
+        signin(client)
+        before = client.get("/api/private/day").json()
+        assert before["stale"] and before["source_age_seconds"] == 3 * 86400
+        os.utime(export, (NOW.timestamp(), NOW.timestamp()))
+        touched = client.get("/api/private/day").json()
+        assert touched["source_modified"] == NOW.isoformat()
+        assert touched["revision"] == before["revision"]
+        assert touched["stale"] and touched["source_age_seconds"] == before["source_age_seconds"]
+        assert touched["source_collected_at"] == collected.isoformat()
+
+        export.write_bytes(b"bad")
+        retained = client.get("/api/private/day").json()
+        assert retained["refresh_error"] and retained["stale"]
+        assert retained["revision"] == before["revision"]
+        assert retained["source_collected_at"] == touched["source_collected_at"]
+        assert retained["source_age_seconds"] == touched["source_age_seconds"]
+
+    export.write_bytes(raw(collected=collected))
+    copied = tmp_path / "copied.csv"
+    copyfile(export, copied)
+    copied_app = create_private_app(
+        export=copied, pin_db=db, password=PASSWORD, secret=KEY, clock=lambda: NOW,
+    )
+    with TestClient(copied_app, base_url="http://localhost") as client:
+        signin(client)
+        same = client.get("/api/private/day").json()
+        assert same["revision"] == before["revision"]
+        assert same["stale"] and same["source_age_seconds"] == before["source_age_seconds"]
+        assert same["source_collected_at"] == collected.isoformat()

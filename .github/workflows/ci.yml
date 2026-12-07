@@ -42,4 +42,12 @@ jobs:
             http://127.0.0.1:4173/api/v1/dashboard --output /dev/null
           chrome=$(command -v google-chrome)
           PULSE_CHROME="$chrome" npm run test:browser
+          PULSE_CHROME="$chrome" npm run test:browser:private
           node tests/browser-smoke.cjs dist "$chrome"
+      - name: Test the standalone preview from disk
+        shell: bash
+        run: |
+          preview="$RUNNER_TEMP/pulse-atlas.html"
+          python -m scripts.portable "$preview"
+          PULSE_PORTABLE="$preview" PULSE_CHROME="$(command -v google-chrome)" \
+            node --test --test-name-pattern="standalone preview" tests/browser.test.mjs

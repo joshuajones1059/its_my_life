@@ -5,7 +5,8 @@
     "test": "vitest run web",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test:browser": "node --test tests/browser.test.mjs"
+    "test:browser": "node --test tests/browser.test.mjs",
+    "test:browser:private": "node --test tests/private-browser.test.mjs"
   },
   "type": "module",
   "dependencies": {

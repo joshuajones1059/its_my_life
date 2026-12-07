@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import "./private.css";
 
 type Slot={utc:string;end_utc:string;local:string;label:string;chapter:number;state:"VALID"|"TRUE_ZERO"|"MISSING"|"UPCOMING";quality:string|null;known_dst_gap:boolean;kwh:string|null;kw:string|null;baseline:string|null;baseline_n:number;baseline_spread:string|null};
 type Stats={expected:number;elapsed:number;recorded:number;missing:number;upcoming:number;zero:number;positive:number;kwh:string|null;peak_kw:string|null;peak_utc:string|null};
 type Memory={utc:string;id:string;tag:string;text:string;created:string;edited:string};
-type Day={date:string;meter:string;revision:string;as_of:string;stats:Stats;slots:Slot[];chapters:(Stats&{name:string;index:number})[];comparison:{count:number;denominator:number;current:string|null;prior:string|null;percent:string|null};pins:Memory[];oldest:string;latest:string;meters:{id:string;label:string}[];source_age_seconds:number;source_modified:string;refresh_error:string|null;stale:boolean;historical_count:number;provisional_count:number};
+type Meter = { id: string; label: string; oldest: string };
+type Day={date:string;meter:string;revision:string;as_of:string;stats:Stats;slots:Slot[];chapters:(Stats&{name:string;index:number})[];comparison:{count:number;denominator:number;current:string|null;prior:string|null;percent:string|null};pins:Memory[];oldest:string;latest:string;meters:Meter[];source_age_seconds:number;source_collected_at:string;refresh_error:string|null;stale:boolean;historical_count:number;provisional_count:number};
 const tags=["Personal note","Cooking","Laundry","Outage (user report)","Other"];
 const f=(v:string|null,n=2)=>v===null?"Unavailable":Number(v).toFixed(n);
 const eastern=(v:string)=>new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",month:"short",day:"numeric",hour:"numeric",minute:"2-digit",timeZoneName:"short"}).format(new Date(v));
@@ -45,25 +46,66 @@ export function PrivateAtlas(){
  useEffect(()=>{void refresh();const timer=window.setInterval(()=>void refresh(),60000);return()=>{clearInterval(timer);requestSeq.current++}},[refresh]);
  const i=day?Math.max(0,day.slots.findIndex(s=>s.utc===selected)):0;const slot=day?.slots[i];const anchor=day&&slot?day.meter+":"+slot.utc:"";
  const existing=day?.pins.find(p=>p.utc===slot?.utc);
+ const activeAnchor = day && (date || day.latest) === day.date && (!meter || meter === day.meter) ? anchor : "";
+ const currentView = useRef({ csrf, anchor: activeAnchor, refresh });
+ useLayoutEffect(() => {
+   currentView.current = { csrf, anchor: activeAnchor, refresh };
+ }, [csrf, activeAnchor, refresh]);
  // Reset the draft only on a new anchor, not on automatic refresh.
  useEffect(()=>{setTag(existing?.tag||tags[0]!);setNote(existing?.text||"");setPinStatus("")},[anchor]);
  function choose(j:number){if(!day)return;const s=day.slots[j];if(s){setSelected(s.utc);setFocus(s.chapter)}}
- async function save(remove=false){if(!day||!slot)return;setPinBusy(true);try{await call("pin",{method:remove?"DELETE":"PUT",headers:{"Content-Type":"application/json","X-Pulse-CSRF":csrf},body:JSON.stringify({meter:day.meter,utc:slot.utc,tag,text:note})});if(remove){setTag(tags[0]!);setNote("")}setPinStatus(remove?"Pin removed.":"Pin saved privately.");await refresh()}catch{setPinStatus("Pin action failed; your draft was retained.")}finally{setPinBusy(false)}}
+ function showToday() {
+   setFocus(null);
+   if (date) setDate("");
+   else void refresh();
+ }
+ function switchMeter(id: string) {
+   const next = day?.meters.find(item => item.id === id);
+   if (!next) return;
+   setDate(current => current && current < next.oldest ? next.oldest : current);
+   setMeter(id);
+   setFocus(null);
+ }
+ async function save(remove = false) {
+   if (!day || !slot || !activeAnchor) return;
+   const target = { meter: day.meter, utc: slot.utc, tag, text: note };
+   const stillOnTarget = () => currentView.current.csrf === csrf && currentView.current.anchor === activeAnchor;
+   setPinBusy(true);
+   try {
+     await call("pin", {
+       method: remove ? "DELETE" : "PUT",
+       headers: { "Content-Type": "application/json", "X-Pulse-CSRF": csrf },
+       body: JSON.stringify(target),
+     });
+     if (stillOnTarget()) {
+       if (remove) {
+         setTag(current => current === tag ? tags[0]! : current);
+         setNote(current => current === note ? "" : current);
+       }
+       setPinStatus(remove ? "Pin removed." : "Pin saved privately.");
+     }
+     if (currentView.current.csrf === csrf) await currentView.current.refresh();
+   } catch {
+     if (stillOnTarget()) setPinStatus("Pin action failed; your draft was retained.");
+   } finally {
+     setPinBusy(false);
+   }
+ }
  async function logout(){try{await call("logout",{method:"POST",headers:{"X-Pulse-CSRF":csrf}});requestSeq.current++;setCsrf("");setDay(undefined);setDate("");setMeter("");setPassword("");setNote("");setTag(tags[0]!);setPinStatus("")}catch{setError("Sign-out failed; retry.")}}
  const c=day?.comparison;
  return <main className={"pa-shell"+(light?" pa-light":"")}>
  <header className="pa-head"><div><span className="pa-kicker">its_my_life / electricity</span><h1>Pulse Atlas ✳</h1></div><div className="pa-actions"><button onClick={()=>setLight(!light)}>{light?"Dark":"Light"} mode</button>{csrf&&<button onClick={()=>void logout()}>Sign out</button>}</div></header>
  {!ready?<p>Checking private session…</p>:!csrf?<section className="pa-card"><h2>Private dashboard</h2><p>Sign in to explore your electricity diary.</p><form onSubmit={login}><label htmlFor="pa-password">Access password</label><input id="pa-password" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} required/><button type="submit">Sign in</button>{loginError&&<p role="alert">{loginError}</p>}</form></section>:<>
  <section className="pa-card"><div className="pa-kicker">Private development · recorded electricity</div><h2>{day?dateName(day.date):"Loading day…"}</h2>
- <div className="pa-actions"><button aria-label="Previous day" disabled={!day||busy||day.date===day.oldest} onClick={()=>{if(day)setDate(stepDate(day.date,-1));setFocus(null)}}>←</button><input aria-label="Choose Syracuse date" type="date" value={date||day?.date||""} min={day?.oldest} max={day?.latest} onChange={e=>{setDate(e.target.value);setFocus(null)}}/><button aria-label="Next day" disabled={!day||busy||day.date===day.latest} onClick={()=>{if(day)setDate(stepDate(day.date,1));setFocus(null)}}>→</button><button onClick={()=>{setDate("");setFocus(null);void refresh()}}>Today</button><button onClick={()=>void refresh()} disabled={busy}>Refresh</button></div>
- {day&&day.meters.length>1&&<label>Meter <select value={day.meter} onChange={e=>{setMeter(e.target.value);setFocus(null)}}>{day.meters.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}</select></label>}
+ <div className="pa-actions"><button aria-label="Previous day" disabled={!day||busy||day.date===day.oldest} onClick={()=>{if(day)setDate(stepDate(day.date,-1));setFocus(null)}}>←</button><input aria-label="Choose Syracuse date" type="date" value={date||day?.date||""} min={day?.oldest} max={day?.latest} onChange={e=>{setDate(e.target.value);setFocus(null)}}/><button aria-label="Next day" disabled={!day||busy||day.date===day.latest} onClick={()=>{if(day)setDate(stepDate(day.date,1));setFocus(null)}}>→</button><button onClick={showToday}>Today</button><button onClick={()=>void refresh()} disabled={busy}>Refresh</button></div>
+ {day&&day.meters.length>1&&<label>Meter <select value={day.meter} onChange={e=>switchMeter(e.target.value)}>{day.meters.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}</select></label>}
  {error&&<p className="pa-warning" role="alert">{error}</p>}
- {day&&<><p className={day.stale?"pa-warning":"pa-muted"}>{day.stale?"Stale snapshot · ":""}{day.refresh_error||"Export modified "+eastern(day.source_modified)} · auto-refresh every minute · {Math.floor(day.source_age_seconds/60)} min old</p><div className="pa-metrics">{[["Recorded energy",f(day.stats.kwh)+(day.stats.kwh===null?"":" kWh")],["Coverage",day.stats.recorded+"/"+day.stats.elapsed],["Observed peak",f(day.stats.peak_kw)+(day.stats.peak_kw===null?"":" kW")]].map(([k,v])=><div key={k}><strong>{v}</strong><span>{k}</span></div>)}</div><p>{day.provisional_count} provisional · {day.historical_count} historical AMI · {day.stats.missing} missing · {day.stats.upcoming} upcoming</p><button onClick={()=>setForensic(!forensic)} aria-pressed={forensic}>{forensic?"Inventive":"Forensic"} voice</button><p aria-live="polite">{day.stats.kwh===null?"No recorded energy; missing does not mean zero.":forensic?f(day.stats.kwh)+" kWh over "+day.stats.recorded+" recorded intervals; "+day.stats.zero+" reported zero.":"Your home recorded "+f(day.stats.kwh)+" kWh across "+day.stats.recorded+" quarters. The orbit tells the rest."}</p></>}
+ {day&&<><p className={day.stale?"pa-warning":"pa-muted"}>{day.stale?"Stale snapshot · ":""}{day.refresh_error?"Retained meter data collected ":"Meter data collected "}{eastern(day.source_collected_at)} · auto-refresh every minute · {Math.floor(day.source_age_seconds/60)} min old</p>{day.refresh_error&&<p className="pa-warning" role="status">{day.refresh_error}</p>}<div className="pa-metrics">{[["Recorded energy",f(day.stats.kwh)+(day.stats.kwh===null?"":" kWh")],["Coverage",day.stats.recorded+"/"+day.stats.elapsed],["Observed peak",f(day.stats.peak_kw)+(day.stats.peak_kw===null?"":" kW")]].map(([k,v])=><div key={k}><strong>{v}</strong><span>{k}</span></div>)}</div><p>{day.provisional_count} provisional · {day.historical_count} historical AMI · {day.stats.missing} missing · {day.stats.upcoming} upcoming</p><button onClick={()=>setForensic(!forensic)} aria-pressed={forensic}>{forensic?"Inventive":"Forensic"} voice</button><p aria-live="polite">{day.stats.kwh===null?"No recorded energy; missing does not mean zero.":forensic?f(day.stats.kwh)+" kWh over "+day.stats.recorded+" recorded intervals; "+day.stats.zero+" reported zero.":"Your home recorded "+f(day.stats.kwh)+" kWh across "+day.stats.recorded+" quarters. The orbit tells the rest."}</p></>}
  </section>
  {day&&slot&&<div className="pa-grid"><section className="pa-card"><h2>Daily orbit · {day.stats.expected} quarters</h2><Orbit day={day} index={i} onSelect={choose} focus={focus}/><p className="pa-muted">Green: historical AMI · amber: provisional · violet: reported zero · hatch: missing · gray: upcoming</p><div className="pa-readout" aria-live="polite"><strong>{slot.label} ({slot.local.slice(-6)})</strong><p>{slot.state==="MISSING"?"NULL · missing":slot.state==="UPCOMING"?"Upcoming":slot.state==="TRUE_ZERO"?"Reported zero": "Recorded"} · {f(slot.kwh)}{slot.kwh!==null?" kWh · "+f(slot.kw)+" kW":""}</p><p className="pa-muted">{slot.quality==="near_real_time_unverified"?"Provisional NRT":slot.quality==="ami_historical_15min"?"Historical AMI (not billing verified)":slot.known_dst_gap?"Known DST gap":"No observation"} · UTC {slot.utc}</p><p>{f(slot.baseline)} {slot.baseline!==null?"kWh":""} positive historical median · {slot.baseline_n} reference dates</p></div><div className="pa-actions"><button aria-label="Previous interval" disabled={i===0} onClick={()=>choose(i-1)}>←</button><select aria-label="Choose interval" value={i} onChange={e=>choose(Number(e.target.value))}>{day.slots.map((s,j)=><option key={s.utc} value={j}>{s.label} ({s.local.slice(-6)})</option>)}</select><button aria-label="Next interval" disabled={i===day.slots.length-1} onClick={()=>choose(i+1)}>→</button></div></section>
  <div className="pa-stack"><section className="pa-card"><h2>Four chapters</h2>{day.chapters.map(ch=><button className="pa-chapter" aria-pressed={focus===ch.index} key={ch.index} onClick={()=>choose(day.slots.findIndex(s=>s.chapter===ch.index))}><span>{ch.name}<small>{ch.recorded}/{ch.elapsed} observed</small></span><strong>{f(ch.kwh)}{ch.kwh!==null?" kWh":""}</strong></button>)}</section>
- <section className="pa-card"><h2>Same time, last week</h2><p>{c!.count}/{c!.denominator} matched quarters · {f(c!.current)} vs {f(c!.prior)} kWh</p><p>{c!.percent===null?"Percent unavailable":Number(c!.percent).toFixed(1)+"% matched change"}</p><small>Includes recorded provisional values; subject to correction. Not a whole-week conclusion.</small></section>
- <section className="pa-card"><h2>Pin a memory</h2><p>{slot.label} · user recollection, not an inferred cause</p><label>Tag<select value={tag} onChange={e=>setTag(e.target.value)}>{tags.map(t=><option key={t}>{t}</option>)}</select></label><label>Note<textarea value={note} maxLength={500} onChange={e=>setNote(e.target.value)}/></label><div className="pa-actions"><button disabled={pinBusy||slot.state==="UPCOMING"} onClick={()=>void save()}>Save pin</button><button disabled={pinBusy||!existing} onClick={()=>void save(true)}>Remove pin</button></div><p role="status">{pinStatus}</p></section><section className="pa-card"><h2>Ledger / weather</h2><p>Rate unavailable. Weather, calibrated mood scores and appliance inference are not connected.</p></section></div></div>}
+ <section className="pa-card"><h2>Same time, last week</h2><p>{c!.count}/{c!.denominator} matched quarters · {f(c!.current)} vs {f(c!.prior)}{c!.current!==null&&c!.prior!==null?" kWh":""}</p><p>{c!.percent===null?"Percent unavailable":Number(c!.percent).toFixed(1)+"% matched change"}</p><small>Includes recorded provisional values; subject to correction. Not a whole-week conclusion.</small></section>
+ <section className="pa-card"><h2>Pin a memory</h2><p>{slot.label} · user recollection, not an inferred cause</p><label>Tag<select value={tag} onChange={e=>setTag(e.target.value)}>{tags.map(t=><option key={t}>{t}</option>)}</select></label><label>Note<textarea value={note} maxLength={500} onChange={e=>setNote(e.target.value)}/></label><div className="pa-actions"><button disabled={pinBusy||!activeAnchor||slot.state==="UPCOMING"} onClick={()=>void save()}>Save pin</button><button disabled={pinBusy||!activeAnchor||!existing} onClick={()=>void save(true)}>Remove pin</button></div><p role="status">{pinStatus}</p></section><section className="pa-card"><h2>Ledger / weather</h2><p>Rate unavailable. Weather, calibrated mood scores and appliance inference are not connected.</p></section></div></div>}
  </>}
  </main>
 }
