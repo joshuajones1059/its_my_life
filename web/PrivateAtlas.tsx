@@ -47,9 +47,10 @@ export function PrivateAtlas(){
  const i=day?Math.max(0,day.slots.findIndex(s=>s.utc===selected)):0;const slot=day?.slots[i];const anchor=day&&slot?day.meter+":"+slot.utc:"";
  const existing=day?.pins.find(p=>p.utc===slot?.utc);
  const activeAnchor = day && (date || day.latest) === day.date && (!meter || meter === day.meter) ? anchor : "";
- const currentView = useRef({ csrf, anchor: activeAnchor, refresh });
+ const currentView = useRef({ csrf, refresh });
  useLayoutEffect(() => {
-   currentView.current = { csrf, anchor: activeAnchor, refresh };
+   // A return to the same interval is a new visit with its own draft and feedback.
+   currentView.current = { csrf, refresh };
  }, [csrf, activeAnchor, refresh]);
  // Reset the draft only on a new anchor, not on automatic refresh.
  useEffect(()=>{setTag(existing?.tag||tags[0]!);setNote(existing?.text||"");setPinStatus("")},[anchor]);
@@ -69,7 +70,9 @@ export function PrivateAtlas(){
  async function save(remove = false) {
    if (!day || !slot || !activeAnchor) return;
    const target = { meter: day.meter, utc: slot.utc, tag, text: note };
-   const stillOnTarget = () => currentView.current.csrf === csrf && currentView.current.anchor === activeAnchor;
+   const viewAtStart = currentView.current;
+   const stillOnTarget = () => currentView.current === viewAtStart;
+   setPinStatus("");
    setPinBusy(true);
    try {
      await call("pin", {

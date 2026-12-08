@@ -175,6 +175,74 @@ test("delayed removal deletes only the original meter's pin", { timeout: 20000 }
   }
 });
 
+test("a late post-save refresh cannot replace the destination view", { timeout: 20000 }, async t => {
+  const { page, full, short } = await openPrivate(t);
+  await showDay(page, "2026-12-06", "Sunday, December 6, 2026", "24.00 kWh", full);
+  await interval(page).selectOption("8");
+  await page.getByRole("textbox", { name: "Note" }).fill("Saved before navigation");
+  let refreshStarted, releaseRefresh;
+  const started = new Promise(resolve => { refreshStarted = resolve; });
+  const released = new Promise(resolve => { releaseRefresh = resolve; });
+  const originalView = new URLSearchParams({ day: "2026-12-06", meter: full });
+  await page.route(url => url.pathname === "/api/private/day" && url.search === "?" + originalView, async route => {
+    const savedDay = await route.fetch();
+    refreshStarted(await savedDay.json());
+    await released;
+    await route.fulfill({ response: savedDay });
+  });
+
+  try {
+    await pinButton(page, "PUT").click();
+    const saved = await started;
+    assert.ok(saved.pins.some(pin => pin.utc === "2026-12-06T07:00:00+00:00" && pin.text === "Saved before navigation"));
+    await showDay(page, "2026-12-05", "Saturday, December 5, 2026", "72.00 kWh", short);
+    await interval(page).selectOption("9");
+    await page.getByLabel("Tag").selectOption("Cooking");
+    await page.getByRole("textbox", { name: "Note" }).fill("Destination draft");
+    releaseRefresh();
+    await pinButton(page, "PUT").and(page.locator(":enabled")).waitFor();
+    assert.equal(await date(page).inputValue(), "2026-12-05");
+    assert.equal(await meter(page).inputValue(), short);
+    assert.equal(await interval(page).inputValue(), "9");
+    assert.match(await page.locator(".pa-readout").innerText(), /0\.75 kWh · 3\.00 kW/);
+    assert.match(await page.locator(".pa-readout").innerText(), /UTC 2026-12-05T07:15:00\+00:00/);
+    assert.match(await page.locator(".pa-card > h2").first().innerText(), /December 5, 2026/);
+    assert.match(await page.locator(".pa-metrics").innerText(), /72\.00 kWh/);
+    assert.equal(await page.getByLabel("Tag").inputValue(), "Cooking");
+    assert.equal(await page.getByRole("textbox", { name: "Note" }).inputValue(), "Destination draft");
+    assert.equal(await page.getByRole("status").innerText(), "");
+  } finally {
+    releaseRefresh();
+  }
+});
+
+test("returning to the same interval keeps the new draft clear of the earlier save status", { timeout: 20000 }, async t => {
+  const { page, full } = await openPrivate(t);
+  await showDay(page, "2026-12-06", "Sunday, December 6, 2026", "24.00 kWh", full);
+  await interval(page).selectOption("10");
+  await page.getByRole("textbox", { name: "Note" }).fill("Submitted note");
+  const gate = await delayPin(page, "PUT");
+
+  try {
+    await pinButton(page, "PUT").click();
+    const target = await gate.waiting;
+    await interval(page).selectOption("11");
+    await interval(page).selectOption("10");
+    await page.getByLabel("Tag").selectOption("Laundry");
+    await page.getByRole("textbox", { name: "Note" }).fill("New unsaved draft");
+    gate.release();
+    await pinButton(page, "PUT").and(page.locator(":enabled")).waitFor();
+    const saved = (await pins(page, "2026-12-06", full)).find(pin => pin.utc === target.utc);
+    assert.equal(saved?.text, "Submitted note");
+    assert.equal(saved?.tag, "Personal note");
+    assert.equal(await page.getByLabel("Tag").inputValue(), "Laundry");
+    assert.equal(await page.getByRole("textbox", { name: "Note" }).inputValue(), "New unsaved draft");
+    assert.equal(await page.getByRole("status").innerText(), "");
+  } finally {
+    gate.release();
+  }
+});
+
 function dayRequests(page) {
   const requests = [];
   page.on("request", request => {
@@ -217,6 +285,7 @@ test("a newer meter and touched file do not hide stale or retained readings", as
 
   const path = join(directory, "export.csv");
   const raw = await readFile(path);
+  const warning = page.getByText(/Export unavailable or invalid; last successful revision retained/);
   const refresh = async () => {
     const result = page.waitForResponse(response => new URL(response.url()).pathname === "/api/private/day");
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
@@ -227,11 +296,22 @@ test("a newer meter and touched file do not hide stale or retained readings", as
     await utimes(path, now, now);
     await refresh();
     await banner.waitFor();
-    await writeFile(path, "bad,csv,data\n1,2,3\n");
-    await refresh();
-    await page.getByText(/Stale snapshot · Retained meter data collected Dec 7.* · 4320 min old/).waitFor();
-    await page.getByText(/Export unavailable or invalid; last successful revision retained/).waitFor();
-    await page.locator(".pa-metrics").getByText("24.00 kWh", { exact: true }).waitFor();
+    const original = raw.toString();
+    const revised = original.replace("2026-12-06T05:15:00+00:00,0.25,2026-12-07", "2026-12-06T05:15:00+00:00,0.50,2026-12-07");
+    assert.notEqual(revised, original);
+    for (const [restored, energy] of [[raw, "24.00 kWh"], [revised, "24.25 kWh"]]) {
+      await writeFile(path, "bad,csv,data\n1,2,3\n");
+      await refresh();
+      await page.getByText(/Stale snapshot · Retained meter data collected Dec 7.* · 4320 min old/).waitFor();
+      await warning.waitFor();
+      await page.locator(".pa-metrics").getByText("24.00 kWh", { exact: true }).waitFor();
+
+      await writeFile(path, restored);
+      await refresh();
+      await warning.waitFor({ state: "detached" });
+      await banner.waitFor();
+      await page.locator(".pa-metrics").getByText(energy, { exact: true }).waitFor();
+    }
   } finally {
     await writeFile(path, raw);
   }
