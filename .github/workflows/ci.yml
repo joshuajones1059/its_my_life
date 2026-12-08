@@ -1,0 +1,53 @@
+name: Pulse Atlas CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test Pulse Atlas
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '26'
+          cache: npm
+      - run: python -m pip install -r requirements-dev.txt
+      - run: npm ci
+      - run: python -m pytest -q
+      - run: npm test
+      - run: npm run build
+      - name: Test the dashboard in Chromium
+        shell: bash
+        run: |
+          python -m uvicorn pulse_atlas.api:app --host 127.0.0.1 --port 4173 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl --fail --silent --retry 15 --retry-delay 1 --retry-connrefused \
+            http://127.0.0.1:4173/api/v1/dashboard --output /dev/null
+          chrome=$(command -v google-chrome)
+          PULSE_CHROME="$chrome" npm run test:browser
+          PULSE_CHROME="$chrome" npm run test:browser:private
+          node tests/browser-smoke.cjs dist "$chrome"
+      - name: Test the standalone preview from disk
+        shell: bash
+        run: |
+          preview="$RUNNER_TEMP/pulse-atlas.html"
+          python -m scripts.portable "$preview"
+          PULSE_PORTABLE="$preview" PULSE_CHROME="$(command -v google-chrome)" \
+            node --test --test-name-pattern="standalone preview" tests/browser.test.mjs
