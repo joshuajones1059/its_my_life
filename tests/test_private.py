@@ -55,7 +55,10 @@ def test_revision_failure_and_dst(env):
         initial=d("2026-12-06")
         assert initial["stats"]["recorded"]==95 and initial["stats"]["zero"]==1 and initial["comparison"]["count"]==95
         assert initial["provisional_count"]==95
-        assert d("2026-03-08")["stats"]["expected"]==92
+        spring = d("2026-03-08")
+        assert spring["stats"]["expected"] == spring["stats"]["recorded"] == 92
+        assert spring["stats"]["missing"] == 0
+        assert not any(slot["local"][11:13] == "02" for slot in spring["slots"])
         fall=d("2026-11-01"); assert fall["stats"]["expected"]==100
         assert [s["label"] for s in fall["slots"] if s["local"][11:16]=="01:00"]==["01:00 EDT","01:00 EST"]
         assert d("2026-12-07")["stats"]["upcoming"]==48
@@ -118,3 +121,57 @@ def test_freshness_survives_touch_copy_and_invalid_replacement(env, tmp_path):
         assert same["revision"] == before["revision"]
         assert same["stale"] and same["source_age_seconds"] == before["source_age_seconds"]
         assert same["source_collected_at"] == collected.isoformat()
+
+
+def test_freshness_uses_latest_collection_across_selected_meter_history(env):
+    export, _, app = env
+    older = NOW - timedelta(days=3)
+    latest = NOW - timedelta(hours=2)
+    rows = list(csv.DictReader(io.StringIO(raw(collected=older).decode())))
+    # The newest collection belongs to an old interval and is neither first nor last.
+    rows[5]["collected_at_utc"] = latest.isoformat()
+    with export.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        signin(client)
+        response = client.get("/api/private/day", params={"day": "2026-12-06"})
+        assert response.status_code == 200
+        model = response.json()
+        assert model["source_collected_at"] == latest.isoformat()
+        assert model["source_age_seconds"] == 2 * 3600
+        assert model["stale"] is False
+
+
+def test_private_day_and_pin_bounds_follow_selected_meter(env):
+    export, _, app = env
+    with export.open("a", newline="") as stream:
+        csv.writer(stream).writerow((
+            "PRIVATE_ACCOUNT", "SHORT_SERVICE", "2026-12-05T00:00:00-05:00",
+            "2026-12-05T00:15:00-05:00", "0.75", NOW.isoformat(), "ami_historical_15min",
+        ))
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        headers = signin(client)
+        meters = client.get("/api/private/day").json()["meters"]
+        assert sorted(meter["oldest"] for meter in meters) == ["2026-03-08", "2026-12-05"]
+        long, short = sorted(meters, key=lambda meter: meter["oldest"])
+        def day(value, meter):
+            return client.get("/api/private/day", params={"day": value, "meter": meter["id"]})
+
+        assert day("2026-12-04", long).status_code == 200
+        before_history = day("2026-12-04", short)
+        assert before_history.status_code == 400
+        assert before_history.json()["detail"] == "Day outside available range"
+        first_day = day("2026-12-05", short)
+        assert first_day.status_code == 200
+        assert first_day.json()["oldest"] == "2026-12-05"
+        assert first_day.json()["stats"]["kwh"] == "0.75"
+
+        pin = {"meter": short["id"], "utc": "2026-12-05T04:45:00+00:00", "tag": "Personal note", "text": "Boundary"}
+        for method in ("PUT", "DELETE"):
+            rejected = client.request(method, "/api/private/pin", json=pin, headers=headers)
+            assert rejected.status_code == 400
+            assert rejected.json()["detail"] == "Anchor precedes available history"
