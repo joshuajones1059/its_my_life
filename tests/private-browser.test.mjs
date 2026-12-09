@@ -302,6 +302,71 @@ for (const dirtyTag of [false, true]) {
     });
 }
 
+for (const method of ["PUT", "DELETE"]) {
+  test(`a slow day round trip keeps a confirmed ${method} in the loaded day`, { timeout: 20000 }, async t => {
+    const { page, full } = await openPrivate(t);
+    const originalDay = "2026-12-06";
+    const otherDay = "2026-11-29";
+    await showDay(page, originalDay, "Sunday, December 6, 2026", "24.00 kWh", full);
+    await interval(page).selectOption(method === "PUT" ? "32" : "33");
+    const note = page.getByRole("textbox", { name: "Note" });
+    const save = pinButton(page, "PUT");
+    await note.fill("Original note");
+    await save.click();
+    await page.getByRole("status").getByText("Pin saved privately.").waitFor();
+    await page.getByRole("button", { name: "Refresh", exact: true }).and(page.locator(":enabled")).waitFor();
+
+    const write = await delayPin(page, method);
+    let releaseReads;
+    const readsHeld = new Promise(resolve => { releaseReads = resolve; });
+    const requestedDay = (request, day) => {
+      const url = new URL(request.url());
+      return url.pathname === "/api/private/day" && url.searchParams.get("day") === day;
+    };
+    await page.route("**/api/private/day?**", async route => {
+      await readsHeld;
+      await route.continue();
+    });
+    try {
+      if (method === "PUT") await note.fill("Updated note");
+      await pinButton(page, method).click();
+      const { utc } = await write.waiting;
+      const outbound = page.waitForRequest(request => requestedDay(request, otherDay));
+      await date(page).fill(otherDay);
+      await outbound;
+      assert.equal(await save.isDisabled(), true);
+
+      const committed = page.waitForResponse(response =>
+        response.url().endsWith("/pin") && response.request().method() === method);
+      write.release();
+      const response = await committed;
+      assert.equal(response.status(), 200);
+      assert.equal(await response.finished(), null);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const expectedText = method === "PUT" ? "Updated note" : "";
+      if (method === "PUT") assert.equal(storedPin(full, utc)?.text, expectedText);
+      else assert.equal(storedPin(full, utc), undefined);
+
+      const inbound = page.waitForRequest(request => requestedDay(request, originalDay));
+      await date(page).fill(originalDay);
+      await inbound;
+      await save.and(page.locator(":enabled")).waitFor();
+      const visibleText = await note.inputValue();
+      await page.getByLabel("Tag").selectOption("Cooking");
+      await save.click();
+      await page.getByRole("status").getByText("Pin saved privately.").waitFor();
+      const stored = storedPin(full, utc);
+      assert.equal(stored?.tag, "Cooking");
+      assert.equal(stored?.text, expectedText);
+      assert.equal(visibleText, expectedText);
+    } finally {
+      write.release();
+      releaseReads();
+      await page.unrouteAll({ behavior: "wait" });
+    }
+  });
+}
+
 test("editing in place during and after a save leaves feedback tied to the submitted draft", { timeout: 20000 }, async t => {
   const { page, full } = await openPrivate(t);
   await showDay(page, "2026-12-06", "Sunday, December 6, 2026", "24.00 kWh", full);

@@ -134,14 +134,16 @@ export function PrivateAtlas(){
        body: JSON.stringify(target),
      });
      const view = currentView.current;
-     if (view.csrf !== csrf || view.requestedDate !== day.date || view.requestedMeter !== target.meter) return;
-     // Reflect the confirmed write while its day refresh is still in flight.
+     if (view.csrf !== csrf) return;
+     // The loaded day may still be visible when navigation is waiting for a response.
      setDay(current => {
        if (current?.date !== day.date || current.meter !== target.meter) return current;
        const pins = current.pins.filter(pin => pin.utc !== target.utc);
        return { ...current, pins: remove ? pins : [...pins, { utc: target.utc, ...fields }] };
      });
-     void view.refresh();
+     if (view.requestedDate === day.date && view.requestedMeter === target.meter) {
+       void view.refresh();
+     }
    } finally {
      setPinBusy(false);
    }
