@@ -91,6 +91,7 @@ class Control:
     revision: int = 0
     state: str = "UNVERIFIED"
     lease: int | None = None
+    lease_origin: int | None = None # E that originally established this lease
     fence: str | None = None
     start: int | None = None
     deadline: int | None = None
@@ -224,12 +225,12 @@ def commit(c,s,*,confirmed,finished):
     if not confirmed or s is None or c.state!="CHECKING" or key(c)!=s.key or finished<s.submitted:
         return c
     e=s.result
-    state,lease="UNVERIFIED",None
+    state,lease,origin="UNVERIFIED",None,None
     if e.outcome==Outcome.DENIED:state="DENIED"
-    elif e.outcome==Outcome.SUCCESS:state,lease="AUTHORIZED",e.media_time+LEASE_SECONDS
+    elif e.outcome==Outcome.SUCCESS:state,lease,origin="AUTHORIZED",e.media_time+LEASE_SECONDS,e.media_time
     elif e.outcome==Outcome.TRANSIENT and s.original_prior is not None:
-        state,lease="AUTHORIZED",s.original_prior
-    return replace(c,state=state,lease=lease,revision=c.revision+1,
+        state,lease,origin="AUTHORIZED",s.original_prior,c.lease_origin
+    return replace(c,state=state,lease=lease,lease_origin=origin,revision=c.revision+1,
                    highest=e.highest,high_meta=e.high_meta,high_digest=e.high_digest,
                    content_status=e.content_status,result_fence=c.fence,
                    evidence_time=e.complete,media_completed=e.media_time,

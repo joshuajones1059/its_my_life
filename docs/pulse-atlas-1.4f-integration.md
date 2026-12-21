@@ -1,8 +1,8 @@
 # Increment 1.4F — synthetic cloud integration candidate
 
 Experimental branch, not deployment approval. Original local API, UI and collector
-are unchanged. No provider calls occur on import. The new package is deliberately
-not mounted on the current API. Use only an independently registered synthetic
+are unchanged. No provider calls occur on import. The new package has its own explicit synthetic service factory and is deliberately
+not mounted on the local API. Use only an independently registered synthetic
 source, never the genuine collector export.
 
 ## Run offline
@@ -60,14 +60,44 @@ Runtime metadata is used for the runtime identity; a separate narrowly granted
 reader token is minted only following the confirmed barrier. Do not share
 genuine source, change its ACL or modify collector configuration/schedule.
 
-Remaining build work: authenticated HTTP/IAP serving boundary, actual pin
-transactions/receipts and migration, private response handling, recovery and
-backup administrative entrypoint, constrained deployment and cleanup controller.
-The launch command, IAP, service identity permissions, actual provider semantics,
-timing, full container memory, iPhone Safari, costs and independent post-run
-cleanup still require verification. No F05–F12 empirical pass, no F04 rclone
-continuity pass, no merge/deployment implied. A direct-ID read path is not an
-rclone write-continuity result.
+The synthetic service now exposes the existing dashboard at `/cloud-private`.
+Every request validates ES256 IAP signature, issuer, exact Cloud Run audience,
+immutable owner subject, email and strict assertion timestamps. Unsigned identity
+headers, local passwords and public fallback routes are not accepted. The day
+request uses POST JSON so date/meter parameters do not enter the URL; explicit
+origin/CSRF control protects all POST/PUT/DELETE. No cache headers are permitted.
+A single in-instance operation lock prevents shared HTTP client/token races.
+Browser concealment rejects delayed responses, clears before refresh/close and
+on visibility/pagehide/lease expiry. Drafts are deliberately discarded when
+private authority is revalidated; the interface warns about that. "Clear view"
+does not terminate the Google IAP session. A single-tab synthetic test is not
+a promise of instantaneous revocation in multiple tabs or of preventing OS
+screenshots. Local /private API/UI remains unchanged in behavior.
+
+Pin day documents are namespace/epoch-bound; expected generation includes delete
+tombstones. Receipt is read before mutable day state on replay. A transaction
+reads control, receipt and day, writes exact receipt and day with preconditions,
+with one guarded Commit. Unknown outcomes use exact receipt inspection without
+blind retry. Response disclosure requires current unchanged authority. Restored
+control must never reauthorize on its archived lease; durable `lease_origin`
+binds original media completion through transient retention. Older state records
+that lack this exact schema fail closed; no earlier candidate has been deployed.
+
+`Dockerfile.feasibility` is an isolated, non-root, single-worker image candidate.
+Build context allowlist excludes data, local caches, secrets and test artifacts.
+The synthetic-only factory requires a mounted exact 64-hex-character fixture key,
+explicit run/project/service/region/audience binding, exact owner subject/email,
+preinitialized state and immutable image. No container daemon was available in
+the development environment; base images and actual startup must be verified
+before admitting live traffic. See the runbook for the single consolidated plan.
+
+`run_manifest.py` is a pure validation helper, not an authorization system or
+provisioner. `recovery.py` constructs an exact new locked state from independently
+verified old and copied bytes and reviewed inventory; it never inherits authority.
+Native backup/restore, independent admin identity, actual note/tombstone
+reconciliation, epoch reservation, CAS installation, old URL fencing and
+reopening remain explicitly administered operations verified during the trial.
+No F05–F12 empirical pass, no F04 rclone continuity pass, no merge/deployment implied.
 
 Official API references for the candidate:
 - https://developers.google.com/workspace/drive/api/reference/rest/v3/files/get
@@ -75,3 +105,7 @@ Official API references for the candidate:
 - https://cloud.google.com/firestore/docs/reference/rpc/google.firestore.v1
 - https://cloud.google.com/storage/docs/request-preconditions
 - https://cloud.google.com/run/docs/securing/service-identity
+- https://cloud.google.com/iap/docs/signed-headers-howto
+- https://cloud.google.com/run/docs/securing/identity-aware-proxy-cloud-run
+- https://cloud.google.com/firestore/native/docs/backups
+- https://cloud.google.com/firestore/native/docs/use-pitr

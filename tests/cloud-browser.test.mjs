@@ -1,0 +1,65 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { after,before,test } from "node:test";
+import { chromium } from "playwright";
+
+let browser,server,base;
+before(async()=>{
+ server=spawn(process.env.PULSE_PYTHON||"python",["-m","uvicorn","cloud_browser_fixture:app","--app-dir","tests","--host","127.0.0.1","--port","0","--no-access-log"],{stdio:["ignore","ignore","pipe"]});
+ base=await new Promise((resolve,reject)=>{
+   let output="";const timer=setTimeout(()=>reject(new Error(output||"Fixture did not start")),15000);
+   server.once("error",e=>{clearTimeout(timer);reject(e)});
+   server.once("exit",code=>{clearTimeout(timer);reject(new Error("Fixture exited "+code+" "+output))});
+   server.stderr.on("data",chunk=>{output+=chunk;const url=output.match(/running on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];if(url){clearTimeout(timer);resolve(url)}});
+ });
+ browser=await chromium.launch(process.env.PULSE_CHROME?{executablePath:process.env.PULSE_CHROME}:{});
+});
+after(async()=>{
+ try{await browser?.close()}finally{if(server?.pid&&server.exitCode===null&&server.signalCode===null){const done=once(server,"exit");server.kill();await done}}
+});
+async function open(t){
+ const page=await browser.newPage({viewport:{width:390,height:844}});
+ const errors=[];page.on("pageerror",e=>errors.push(e.message));
+ t.after(async()=>{await page.close();assert.deepEqual(errors,[])});
+ await page.goto(base+"/cloud-private");
+ await page.getByRole("heading",{name:"Daily orbit · 96 quarters"}).waitFor();
+ return page;
+}
+test("cloud view is concealed before a refresh, Clear view invalidates pending response",async t=>{
+ const page=await open(t);let release,started;
+ const pending=new Promise(r=>release=r),waiting=new Promise(r=>started=r);
+ await page.route("**/api/private/refresh",async route=>{started();await pending;await route.continue()});
+ await page.getByRole("button",{name:"Refresh",exact:true}).click();await waiting;
+ await page.getByRole("heading",{name:"Daily orbit · 96 quarters"}).waitFor({state:"hidden"});
+ await page.getByRole("button",{name:"Clear view"}).click();
+ release();
+ await page.getByRole("heading",{name:"Private view closed"}).waitFor();
+ await page.waitForTimeout(500);
+ assert.equal(await page.getByRole("heading",{name:"Daily orbit · 96 quarters"}).count(),0);
+});
+test("actual browser rejects a delayed response whose authority window expired",async t=>{
+ const page=await open(t);
+ await page.route("**/api/private/day",async route=>{
+   const res=await route.fetch();const body=await res.json();body.valid_for_ms=100;
+   await new Promise(r=>setTimeout(r,300));await route.fulfill({response:res,json:body});
+ });
+ await page.getByRole("button",{name:"Refresh",exact:true}).click();
+ await page.getByText("Private data unavailable. Try Refresh.").waitFor();
+ assert.equal(await page.getByRole("heading",{name:"Daily orbit · 96 quarters"}).count(),0);
+});
+test("pin save and remove through cloud application and real rendered interface",async t=>{
+ const page=await open(t);
+ await page.getByLabel("Choose Syracuse date").fill("2025-12-31");
+ await page.getByRole("heading",{name:"Wednesday, December 31, 2025"}).waitFor();
+ await page.getByLabel("Choose interval").selectOption("76");
+ await page.getByLabel("Note").fill("synthetic browser note");
+ await page.getByRole("button",{name:"Save pin"}).click();
+ await page.getByRole("heading",{name:"Wednesday, December 31, 2025"}).waitFor();
+ await page.getByLabel("Choose interval").selectOption("76");
+ assert.equal(await page.getByLabel("Note").inputValue(),"synthetic browser note");
+ await page.getByRole("button",{name:"Remove pin"}).click();
+ await page.getByRole("heading",{name:"Wednesday, December 31, 2025"}).waitFor();
+ await page.getByLabel("Choose interval").selectOption("76");
+ assert.equal(await page.getByLabel("Note").inputValue(),"");
+});

@@ -10,7 +10,7 @@ from .coordinator import Coordinator
 
 class MetadataIdentity:
     ROOT='http://metadata.google.internal/computeMetadata/v1/'
-    def __init__(self,clock,expected_email,session=None):
+    def __init__(self,clock,expected_email,session=None,expected_project_number=None):
         if not re.fullmatch(r'[a-z][a-z0-9-]{4,29}@'+re.escape(clock.permit.project)+r'\.iam\.gserviceaccount\.com',expected_email):
             raise Stop('runtime identity')
         self.clock=clock;self.email=expected_email;self.session=session or requests.Session();self.cached=None
@@ -18,8 +18,10 @@ class MetadataIdentity:
             self.session.trust_env=False
             self.session.mount('http://',requests.adapters.HTTPAdapter(max_retries=0))
         self.confirmed=False
+        self.expected_project_number=expected_project_number
+        if expected_project_number is not None and not re.fullmatch(r"[0-9]{6,20}",expected_project_number):raise Stop("project number")
     def _get(self,path,limit):
-        if path not in ('project/project-id','instance/service-accounts/default/email','instance/service-accounts/default/token'):raise Stop('metadata path')
+        if path not in ('project/project-id','project/numeric-project-id','instance/service-accounts/default/email','instance/service-accounts/default/token'):raise Stop('metadata path')
         cutoff=self.clock.permit.expires;t=self.clock.remaining(cutoff)
         try:
             with self.session.get(self.ROOT+path,headers={'Metadata-Flavor':'Google','Accept-Encoding':'identity'},allow_redirects=False,stream=True,timeout=(t,t)) as r:
@@ -34,6 +36,7 @@ class MetadataIdentity:
     def verify(self):
         if self._get('project/project-id',128)!=self.clock.permit.project.encode() or self._get('instance/service-accounts/default/email',512)!=self.email.encode():
             raise Stop('runtime project or identity mismatch')
+        if self.expected_project_number is not None and self._get('project/numeric-project-id',32)!=self.expected_project_number.encode():raise Stop('runtime project number mismatch')
         self.confirmed=True
     def token(self):
         if not self.confirmed:raise Stop('runtime identity not confirmed')
@@ -56,11 +59,11 @@ class RuntimeCredentials(Credentials):
         self.expiry=datetime.fromtimestamp(token.expires,timezone.utc).replace(tzinfo=None)
 
 @contextmanager
-def open_runtime(*,permit,database,bucket,epoch,source_generation,file_id,reader_email,runtime_email,key,expected_key_hash,baseline_digest,meters):
+def open_runtime(*,permit,database,bucket,epoch,source_generation,file_id,reader_email,runtime_email,key,expected_key_hash,baseline_digest,meters,project_number=None):
     """Explicit invocation after owner approval. No resource creation, no static keys.
     Yields a Coordinator for registered synthetic fixtures, not an HTTP handler."""
     clock=Clock(permit)
-    identity=MetadataIdentity(clock,runtime_email)
+    identity=MetadataIdentity(clock,runtime_email,expected_project_number=project_number)
     http=client=None
     try:
         identity.verify()

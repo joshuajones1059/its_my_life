@@ -1,0 +1,20 @@
+# Synthetic-only image candidate. Pin both base image digests during approved preflight.
+FROM node:26-bookworm-slim AS ui
+WORKDIR /build
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY web ./web
+COPY index.html tsconfig.json vite.config.ts ./
+RUN npm run build
+
+FROM python:3.13-slim-bookworm
+WORKDIR /app
+COPY requirements.txt requirements-cloud.txt ./
+RUN pip install --no-cache-dir --only-binary=:all: -r requirements.txt -r requirements-cloud.txt
+COPY pulse_atlas ./pulse_atlas
+COPY --from=ui /build/dist ./dist
+RUN groupadd --gid 10001 pulse && useradd --uid 10001 --gid 10001 --no-create-home pulse
+USER 10001:10001
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+EXPOSE 8080
+CMD ["python","-m","uvicorn","pulse_atlas.cloud.serve:factory","--factory","--host","0.0.0.0","--port","8080","--workers","1","--no-proxy-headers","--no-access-log","--log-level","warning"]

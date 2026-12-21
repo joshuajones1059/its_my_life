@@ -9,7 +9,7 @@ from google.cloud.firestore_v1.services.firestore import FirestoreClient
 from google.cloud.firestore_v1.services.firestore.transports.grpc import FirestoreGrpcTransport
 from google.auth.transport.grpc import secure_authorized_channel
 from google.auth.transport.requests import Request
-from .contract import Control,Meta
+from .contract import Control,Meta,LEASE_SECONDS,ATTEMPT_SECONDS,trustworthy_meta
 from .providers import Stop,Ambiguous,json_object
 TICKET=ContextVar('pulse_commit_ticket',default=None)
 class Cutoff(Stop):pass
@@ -60,7 +60,7 @@ def ref_valid(r,run,epoch,seq):
                 and hexhash(r.digest) and (r.generation is None or type(r.generation)is int and r.generation>0)
                 and type(r.end)is int and type(r.fence)is str and r.fence)
 
-def check(s,permit,file_id,epoch,generation):
+def check(s,permit,file_id,epoch,generation,now=None):
     c=s.control
     if (s.run!=permit.run or c.file_id!=file_id or c.epoch!=epoch or c.generation!=generation
         or type(c.schema)is not int or c.schema!=1 or type(s.serial)is not int or s.serial<0
@@ -74,8 +74,24 @@ def check(s,permit,file_id,epoch,generation):
         or c.state=='AUTHORIZED' and c.lease is None
         or c.state!='AUTHORIZED' and c.lease is not None
         or c.state=='CHECKING' and (not c.fence or type(c.start)is not int or type(c.deadline)is not int or c.deadline!=c.start+40)
-        or c.high_meta is not None and (c.high_meta.id!=file_id or str(c.highest)!=c.high_meta.version)
+        or c.high_meta is not None and (c.high_meta.id!=file_id or str(c.highest)!=c.high_meta.version or not trustworthy_meta(c.high_meta))
         or not isinstance(s.retired,tuple) or len(s.retired)>16):raise Stop('incompatible control')
+    if c.state=='AUTHORIZED':
+        if (any(type(v)is not int for v in (c.lease_origin,c.start,c.deadline,c.evidence_time))
+            or c.lease!=c.lease_origin+LEASE_SECONDS or c.deadline!=c.start+ATTEMPT_SECONDS
+            or not c.start<=c.evidence_time<c.deadline or c.prior_lease is not None
+            or type(c.fence)is not str or not re.fullmatch('[a-f0-9]{32}',c.fence)
+            or c.result_fence!=c.fence or c.classification not in ('SUCCESS','TRANSIENT')
+            or now is not None and (c.evidence_time>now or c.lease_origin>now)):
+            raise Stop('invalid lease provenance')
+        if c.classification=='SUCCESS' and (c.media_completed!=c.lease_origin or not c.start<=c.lease_origin<=c.evidence_time):
+            raise Stop('invalid lease origin')
+        if c.classification=='TRANSIENT' and (c.media_completed is not None or c.lease_origin>c.start):
+            raise Stop('invalid retained lease')
+    elif c.state=='CHECKING':
+        if (c.prior_lease is None)!=(c.lease_origin is None) or c.lease_origin is not None and (type(c.lease_origin)is not int or c.prior_lease!=c.lease_origin+LEASE_SECONDS or c.lease_origin>c.start):
+            raise Stop('invalid prior lease')
+    elif c.lease_origin is not None or c.prior_lease is not None:raise Stop('inactive lease provenance')
     refs=[r for r in (s.current,s.previous,s.active) if r is not None]
     if any(not ref_valid(r,s.run,epoch,s.seq) for r in refs):raise Stop('incompatible reference')
     names=[r.name for r in refs]
@@ -112,7 +128,7 @@ class Firestore:
         self.client=client;self.clock=clock;self.file_id=file_id;self.epoch=epoch;self.generation=generation
         self.db='projects/'+clock.permit.project+'/databases/'+database
         self.name=self.db+'/documents/pulse_feasibility_runs/'+clock.permit.run
-    def validate(self,s):return check(s,self.clock.permit,self.file_id,self.epoch,self.generation)
+    def validate(self,s):return check(s,self.clock.permit,self.file_id,self.epoch,self.generation,self.clock.now())
     def read(self,cutoff,transaction=b''):
         try:d=self.client.get_document(request={'name':self.name,'transaction':transaction},retry=None,timeout=self.clock.remaining(cutoff))
         except exc.GoogleAPICallError:raise Stop('control unavailable') from None

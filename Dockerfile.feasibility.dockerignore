@@ -1,0 +1,14 @@
+**
+!package.json
+!package-lock.json
+!index.html
+!tsconfig.json
+!vite.config.ts
+!requirements.txt
+!requirements-cloud.txt
+!web/
+!web/**
+!pulse_atlas/
+!pulse_atlas/**
+**/__pycache__/
+**/*.pyc

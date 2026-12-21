@@ -1,5 +1,7 @@
 """Real Google API adapters. No provisioning, credential discovery or network on import."""
 from dataclasses import dataclass,field
+from contextvars import ContextVar
+from contextlib import contextmanager
 from datetime import datetime,timezone
 from urllib.parse import quote
 import json,re,time
@@ -62,16 +64,22 @@ class Permit:
 class Clock:
     """Conservative wall/monotonic cross-check, scoped to one run."""
     def __init__(self,permit,wall=time.time,mono=time.monotonic):
-        self.permit=permit;self.wall=wall;self.mono=mono;self.w0=wall();self.m0=mono()
+        self.permit=permit;self.wall=wall;self.mono=mono;self.w0=wall();self.m0=mono();self.limit=ContextVar("request_cutoff",default=permit.expires)
         if not 0<permit.expires-self.w0<=3600:raise Stop('invalid time window')
     def now(self):
         wall=self.wall();elapsed=self.mono()-self.m0
         if elapsed<0 or abs((wall-self.w0)-elapsed)>1:raise Stop('uncertain clock')
         return int(wall)
     def remaining(self,cutoff):
-        now=self.now();r=min(cutoff,self.permit.expires)-max(self.wall(),self.w0+self.mono()-self.m0)
+        now=self.now();r=min(cutoff,self.permit.expires,self.limit.get())-max(self.wall(),self.w0+self.mono()-self.m0)
         if r<=2 or now>=self.permit.expires:raise Stop('deadline')
         return min(r-2,10)
+
+    @contextmanager
+    def bounded(self,cutoff):
+        token=self.limit.set(min(cutoff,self.limit.get()))
+        try:yield
+        finally:self.limit.reset(token)
 
 @dataclass(frozen=True)
 class Token:

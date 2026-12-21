@@ -160,4 +160,4 @@ function App() {
   </>;
 }
 
-createRoot(document.getElementById("root")!).render(window.location.pathname === "/private" ? <PrivateAtlas /> : <App />);
+createRoot(document.getElementById("root")!).render(window.location.pathname === "/cloud-private" ? <PrivateAtlas cloud /> : window.location.pathname === "/private" ? <PrivateAtlas /> : <App />);
