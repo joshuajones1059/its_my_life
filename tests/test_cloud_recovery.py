@@ -12,7 +12,7 @@ class Recovery(unittest.TestCase):
         self.lab=fixture.Integration();self.lab.setUp();self.addCleanup(self.lab.doCleanups)
         self.lab.co.refresh();s=self.lab.state();r=s.current
         self.data=self.lab.session.objects[r.name][1]
-        self.e=RecoveryEvidence(s.run,fixture.EPOCH,'f'*32,fixture.FILE,fixture.GEN,s.control.highest,s.control.high_digest,s.control.accepted_version,r,'f'*64,digest(fixture.KEY),True,True,True)
+        self.e=RecoveryEvidence(s.run,fixture.EPOCH,'f'*32,fixture.FILE,fixture.GEN,s.control.highest,s.control.high_digest,s.control.high_meta,s.control.accepted_version,r,'f'*64,digest(fixture.KEY),True,True,True)
     def prepare(self,e=None,new=None):
         return prepare_locked(e or self.e,old_bytes=self.data,new_bytes=self.data if new is None else new,new_generation=2,expected_note_digest=self.e.note_inventory_digest,expected_key_digest=self.e.key_digest,meters=self.lab.co.meters)
     def test_recovery_never_inherits_lease(self):
@@ -28,3 +28,13 @@ class Recovery(unittest.TestCase):
     def test_explicit_reopen(self):
         s=self.prepare()
         with self.assertRaises(Stop):reopen_locked(s,exact_locked_state=s,independent_owner_approval=False,verified_copy_still_present=True)
+
+    def test_metadata_dispute_survives_epoch_recovery(self):
+        from pulse_atlas.cloud.contract import begin,evaluate,Outcome
+        locked=self.prepare()
+        reopened=reopen_locked(locked,exact_locked_state=locked,independent_owner_approval=True,verified_copy_still_present=True)
+        c=begin(reopened.control,fixture.NOW,'c'*32)
+        self.assertEqual(c.high_meta,self.e.highest_meta)
+        changed=replace(self.e.highest_meta,modified=self.e.highest_meta.modified+1)
+        observation=evaluate(c,before=changed,payload=fixture.DATA,after=changed,media_time=fixture.NOW,complete=fixture.NOW+1)
+        self.assertEqual(observation.outcome,Outcome.DENIED)

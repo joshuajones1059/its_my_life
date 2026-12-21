@@ -102,8 +102,12 @@ clone. A separately authorized PITR clone can exercise the fencing/copy-forward
 mechanics within the same project, not substitute the original native-backup
 requirement. Verify backup UID/source/time and database, separate recovery epoch
 reservation outside restored data, copy exact verified cache bytes into the fresh
-namespace, validate independent H/A evidence and full note inventory with owner
-review; retired receipt namespaces must never authorize new writes. Install
+namespace, validate independent H/A evidence including retained high-version metadata and full note inventory with owner
+review. Admin must copy the complete validated day documents to fresh epoch keys,
+retaining meter and UTC anchors, pin IDs, original timestamps, generations and
+delete tombstones; compare the complete independently reviewed inventory including
+missing/deleted rows. Never copy old receipt documents into the new namespace;
+retired receipt namespaces must never authorize new writes. Install
 RECOVERY_LOCKED via admin transaction, verify before explicit admin reopen to
 UNVERIFIED with no lease; demonstrate new IAP/runtime/Drive verification before
 any disclosure. No ordinary owner-browser admin endpoint. Preserve old resources

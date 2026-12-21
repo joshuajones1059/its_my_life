@@ -9,9 +9,10 @@ class Manifest(unittest.TestCase):
     def test_exact_reuse(self):
         self.assertEqual(validate(S,NOW,for_deploy=True)['gross_projected_total'],'0.82')
     def test_budget_and_alert(self):
-        for m in (replace(S,gross_verified='2.8'),replace(S,alert_fired=True),replace(S,gross_verified='1.05')):
+        for m in (replace(S,gross_verified='2.8'),replace(S,alert_fired=True),replace(S,gross_verified='1.05'),replace(S,gross_verified='0.75'),replace(S,alert_fired=None)):
             with self.assertRaises(Stop):validate(m,NOW)
         validate(replace(S,alert_fired=True,alert_reviewed=True),NOW)
+        validate(replace(S,gross_verified='0.75',alert_reviewed=True),NOW)
     def test_no_approval_or_stale(self):
         for m in (replace(S,approval_reference=''),replace(S,gross_observed_at=NOW-901),replace(S,independently_verified=False),replace(S,cleanup_deadline=NOW+601)):
             with self.assertRaises(Stop):validate(m,NOW)

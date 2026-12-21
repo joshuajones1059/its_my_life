@@ -54,7 +54,8 @@ def validate(s,now,*,for_deploy=False):
     if type(s.approval_reference)is not str or not s.approval_reference or any(v is not True for v in (s.independently_verified,s.project_active,s.billing_enabled)):raise Stop('approval/preflight incomplete')
     if type(s.gross_observed_at)is not int or not 0<=now-s.gross_observed_at<=900:raise Stop('gross evidence stale')
     gross,additional=money(s.gross_verified),money(s.gross_projected_additional)
-    if gross+additional>Decimal('3') or (gross>=Decimal('1') or s.alert_fired is True) and s.alert_reviewed is not True:raise Stop('spend threshold')
+    if (type(s.alert_fired)is not bool or type(s.alert_reviewed)is not bool or gross+additional>Decimal('3')
+        or (gross+additional>=Decimal('1') or s.alert_fired) and not s.alert_reviewed):raise Stop('spend threshold')
     p=s.permit.project;r=s.permit.run
     if (not re.fullmatch('[0-9]{6,20}',s.project_number) or not re.fullmatch('[a-z]+-[a-z]+[0-9]',s.region)
         or s.database!=r or s.service!=r or not re.fullmatch(r'pulse-feas-[a-f0-9]{16}',s.restore_database)

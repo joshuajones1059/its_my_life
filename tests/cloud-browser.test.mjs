@@ -6,7 +6,7 @@ import { chromium } from "playwright";
 
 let browser,server,base;
 before(async()=>{
- server=spawn(process.env.PULSE_PYTHON||"python",["-m","uvicorn","cloud_browser_fixture:app","--app-dir","tests","--host","127.0.0.1","--port","0","--no-access-log"],{stdio:["ignore","ignore","pipe"]});
+ server=spawn(process.env.PULSE_PYTHON||"python",["-m","uvicorn","cloud_browser_fixture:app","--app-dir","tests","--host","127.0.0.1","--port","0","--no-access-log","--no-use-colors"],{stdio:["ignore","ignore","pipe"]});
  base=await new Promise((resolve,reject)=>{
    let output="";const timer=setTimeout(()=>reject(new Error(output||"Fixture did not start")),15000);
    server.once("error",e=>{clearTimeout(timer);reject(e)});
@@ -20,6 +20,7 @@ after(async()=>{
 });
 async function open(t){
  const page=await browser.newPage({viewport:{width:390,height:844}});
+ page.setDefaultTimeout(10000);
  const errors=[];page.on("pageerror",e=>errors.push(e.message));
  t.after(async()=>{await page.close();assert.deepEqual(errors,[])});
  await page.goto(base+"/cloud-private");
