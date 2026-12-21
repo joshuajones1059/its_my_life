@@ -38,10 +38,11 @@ class Scope:
     project_active:bool
     billing_enabled:bool
     independently_verified:bool
+    original_fixture_id:str|None=None
 
 # No wildcard or project creation, no collector or genuine file operation.
 CORE=frozenset({'mint-read-only-reader','initialize-run-state','deploy-private-service','invoke-synthetic-service','cleanup-registered-resources'})
-PROVISION=frozenset({'enable-specific-apis','create-named-database','create-dedicated-bucket','create-dedicated-registry','build-pinned-image','create-synthetic-key-secret','create-runtime-identity','create-reader-identity','grant-exact-runtime-roles','grant-exact-reader-file'})
+PROVISION=frozenset({'enable-specific-apis','create-named-database','create-dedicated-bucket','create-dedicated-registry','build-pinned-image','create-synthetic-key-secret','create-runtime-identity','create-reader-identity','grant-exact-runtime-roles','grant-exact-reader-file','create-one-synthetic-copy','update-registered-synthetic-copy','revoke-registered-reader-grant'})
 OPTIONAL=frozenset({'create-backup-schedule','restore-exact-backup','restore-point-in-time-clone',
                    'fence-old-runtime','initialize-recovery-epoch','copy-verified-cache','reopen-recovery'})
 
@@ -71,6 +72,9 @@ def validate(s,now,*,for_deploy=False):
         if not re.fullmatch(r'[a-z][a-z0-9-]{4,29}@'+re.escape(p)+r'\.iam\.gserviceaccount\.com',email):raise Stop('identity outside project')
     if s.runtime_email==s.reader_email or not isinstance(s.approved_ops,frozenset) or not CORE<=s.approved_ops<=CORE|PROVISION|OPTIONAL:raise Stop('scope mismatch')
     if s.image_digest is None and 'build-pinned-image' not in s.approved_ops:raise Stop('image source unspecified')
+    if 'update-registered-synthetic-copy' in s.approved_ops and 'create-one-synthetic-copy' not in s.approved_ops:raise Stop('synthetic copy not registered')
+    if 'create-one-synthetic-copy' in s.approved_ops and (type(s.original_fixture_id)is not str or not re.fullmatch('[A-Za-z0-9_-]{10,200}',s.original_fixture_id) or s.original_fixture_id==s.synthetic_file):raise Stop('original fixture must stay untouched')
+    if 'revoke-registered-reader-grant' in s.approved_ops and not {'create-one-synthetic-copy','grant-exact-reader-file'}<=s.approved_ops:raise Stop('revocation requires registered disposable-copy grant')
     # No executable shell or provider mutator returned.
     return {'run':r,'runtime_cutoff':s.permit.expires,'cleanup_deadline':s.cleanup_deadline,
             'gross_projected_total':str(gross+additional),'approved_ops':sorted(s.approved_ops)}

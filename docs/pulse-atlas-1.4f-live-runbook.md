@@ -64,7 +64,15 @@ Runtime has no bootstrap/restore mutation path. Grant exact database access with
 documented database-conditioned IAM and verify isolation independently; grant
 only necessary bucket object operations and reader getAccessToken on exact reader.
 Grant exact synthetic Drive file read access to reader only (already verified
-existing grant can be reused); no Drive write scope. Runtime must have no admin,
+existing grant can be reused); no Drive write scope. For actual changed-content
+verification, explicitly approve ONE registered disposable synthetic Drive copy
+of the independently verified original fixture, with exact non-public ACL;
+never modify the retained original. Register the returned copy ID before service
+configuration. Any owner-side update is restricted to that copy, preserving
+its ID, exact reader ACL and history; append a synthetic provisional row or
+metadata-only change as appropriate. Never count owner API writes as rclone
+continuity. At the end, revoke the temporary reader grant and use that cleanup
+transition to observe denial; delete only the registered disposable copy. Runtime must have no admin,
 billing, project creation, backup/restore, permission-change or production access.
 Retain external independent administrator for recovery. Confirm service metadata
 project ID and number, runtime email, K_SERVICE, expected region/audience, exact

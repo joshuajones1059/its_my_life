@@ -23,3 +23,15 @@ class Manifest(unittest.TestCase):
         proposal=replace(S,image_digest=None,approved_ops=CORE|{'build-pinned-image'})
         validate(proposal,NOW)
         with self.assertRaises(Stop):validate(proposal,NOW,for_deploy=True)
+
+    def test_disposable_copy_not_existing_source(self):
+        ops=CORE|{'create-one-synthetic-copy','update-registered-synthetic-copy'}
+        validate(replace(S,approved_ops=ops,original_fixture_id='original-fixture-only'),NOW)
+        for m in (replace(S,approved_ops=ops,original_fixture_id=S.synthetic_file),replace(S,approved_ops=CORE|{'update-registered-synthetic-copy'})):
+            with self.assertRaises(Stop):validate(m,NOW)
+
+    def test_revocation_only_of_registered_disposable_grant(self):
+        ops=CORE|{'revoke-registered-reader-grant'}
+        for incomplete in (ops,ops|{'create-one-synthetic-copy'},ops|{'grant-exact-reader-file'}):
+            with self.assertRaises(Stop):validate(replace(S,approved_ops=incomplete,original_fixture_id='original-fixture-only'),NOW)
+        validate(replace(S,approved_ops=ops|{'create-one-synthetic-copy','grant-exact-reader-file'},original_fixture_id='original-fixture-only'),NOW)
