@@ -201,3 +201,100 @@ class Integration(unittest.TestCase):
         with self.assertRaises(Stop):identity.verify()
         with self.assertRaises(Stop):identity.token()
         self.assertEqual(len(session.calls),1)
+    def _post_503_once(self):
+        orig=self.session.request;meta_calls=0
+        def wrapped(method,url,**kw):
+            nonlocal meta_calls
+            p=kw.get('params') or {}
+            if 'www.googleapis.com' in url and p.get('alt')!='media':
+                meta_calls+=1
+                if meta_calls==2:
+                    return Session.err(503,'backendError')
+            return orig(method,url,**kw)
+        self.session.request=wrapped
+    def test_truncated_media_plus_post_503_unverified(self):
+        from pulse_atlas.cloud.contract import effective
+        self.assertEqual(self.co.refresh(),'ACCEPTED')
+        self.t+=5;self.m+=5;self.session.ver=2
+        self.session.fault=Resp(200,self.session.data[:-2])
+        self._post_503_once()
+        self.assertEqual(self.co.refresh(),'UNVERIFIED')
+        c=self.state().control
+        self.assertIsNone(c.lease)
+        self.assertFalse(effective(c,self.t))
+    def test_bad_checksum_plus_post_503_unverified(self):
+        from pulse_atlas.cloud.contract import effective
+        self.assertEqual(self.co.refresh(),'ACCEPTED')
+        self.t+=5;self.m+=5;self.session.ver=2
+        self.session.fault=Resp(200,b'z'*len(self.session.data))
+        self._post_503_once()
+        self.assertEqual(self.co.refresh(),'UNVERIFIED')
+        c=self.state().control
+        self.assertIsNone(c.lease)
+        self.assertFalse(effective(c,self.t))
+    def test_valid_media_plus_post_503_retains_prior_lease(self):
+        from pulse_atlas.cloud.contract import effective
+        self.assertEqual(self.co.refresh(),'ACCEPTED')
+        prior_lease=self.state().control.lease
+        self.t+=5;self.m+=5;self.session.ver=2
+        self._post_503_once()
+        self.assertEqual(self.co.refresh(),'AUTHORIZED')
+        c=self.state().control
+        self.assertEqual(c.lease,prior_lease)
+        self.assertIsNone(c.high_digest)
+        self.assertTrue(effective(c,self.t))
+    def _intercepted_store(self,state):
+        test_self=self
+        class Delay(grpc.UnaryUnaryClientInterceptor):
+            def intercept_unary_unary(self,continuation,details,request):
+                if details.method.endswith('/Commit'):
+                    state['initial'].append(details.timeout)
+                    d=state['delay'];state['delay']=0.0
+                    if d:
+                        test_self.t+=d;test_self.m+=d
+                return continuation(details,request)
+        class Capture(grpc.UnaryUnaryClientInterceptor):
+            def intercept_unary_unary(self,continuation,details,request):
+                if details.method.endswith('/Commit'):
+                    state['forwarded'].append(details.timeout)
+                return continuation(details,request)
+        channel=grpc.insecure_channel(self.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
+        self.loop.channels.append(channel)
+        guarded=grpc.intercept_channel(channel,Delay(),DispatchGuard(),Capture())
+        client=FirestoreClient(transport=FirestoreGrpcTransport(channel=guarded))
+        return Firestore(client,self.clock,RUN,FILE,EPOCH,GEN)
+    def test_dispatch_guard_forwards_shrunk_timeout_control_commit(self):
+        state={'delay':38.5,'initial':[],'forwarded':[]}
+        store=self._intercepted_store(state)
+        co=Coordinator(store,self.reader,self.objects,key=KEY,expected_key_hash=digest(KEY),baseline_digest=digest(DATA),approved_meters={opaque(KEY,'fixture-a','fixture-b')})
+        # Control commit delayed past margin is rejected before dispatch.
+        with self.assertRaises((Stop,Ambiguous)):co.refresh()
+        self.assertEqual(state['initial'],[10.0])
+        self.assertEqual(state['forwarded'],[])
+        # Control commit delayed inside margin forwards shrunk timeout (1.0s, not stale 10.0s).
+        self.t=int(self.t)+1;self.m=self.t-NOW
+        state['delay']=37.0;state['initial'].clear();state['forwarded'].clear()
+        self.assertEqual(co.refresh(),'ACCEPTED')
+        self.assertEqual(state['initial'][0],10.0)
+        self.assertGreaterEqual(len(state['forwarded']),1)
+        self.assertAlmostEqual(state['forwarded'][0],1.0,places=6)
+    def test_dispatch_guard_forwards_shrunk_timeout_pin_commit(self):
+        from pulse_atlas.cloud.pins import Pins,Mutation
+        state={'delay':0.0,'initial':[],'forwarded':[]}
+        store=self._intercepted_store(state)
+        self.assertEqual(self.co.refresh(),'ACCEPTED')
+        s=self.state();pins=Pins(store)
+        m=Mutation(opaque(KEY,'fixture-a','fixture-b'),'2026-01-01T00:00:00+00:00','Cooking','synthetic',0,'a'*32,EPOCH,False)
+        # Pin commit delayed past margin is rejected before dispatch.
+        state['delay']=10.5
+        with self.assertRaises(Stop):pins.mutate(s,m,self.t+12,eligible=True)
+        self.assertEqual(state['initial'],[10.0])
+        self.assertEqual(state['forwarded'],[])
+        # Pin commit delayed inside margin forwards shrunk timeout (1.0s, not stale 10.0s).
+        self.t=int(self.t)+1;self.m=self.t-NOW
+        m2=replace(m,operation='b'*32)
+        state['delay']=9.0;state['initial'].clear();state['forwarded'].clear()
+        self.assertEqual(pins.mutate(s,m2,self.t+12,eligible=True)['outcome'],'APPLIED')
+        self.assertEqual(state['initial'],[10.0])
+        self.assertEqual(len(state['forwarded']),1)
+        self.assertAlmostEqual(state['forwarded'][0],1.0,places=6)

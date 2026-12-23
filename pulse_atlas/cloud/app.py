@@ -57,27 +57,87 @@ def create_app(coordinator,verifier,*,origin,web_root):
         values=req.headers.getlist('x-goog-iap-jwt-assertion')
         if len(values)!=1:raise Stop('IAP required')
         return verifier.verify(values[0])
-    @app.middleware('http')
-    async def boundary(req,call_next):
-        try:req.state.cutoff=await run_in_threadpool(verify,req)
-        except Stop:return err(401)
-        if req.method not in ('GET','HEAD','POST','PUT','DELETE'):return err(405)
-        if req.method in ('POST','PUT','DELETE'):
-            if req.headers.getlist('origin')!=[origin] or req.headers.getlist('x-pulse-csrf')!=[csrf]:return err(403)
-            # Disallow chunked/unbounded request bodies. Only the explicit small JSON mutation needs a body.
-            length=req.headers.get('content-length','0')
-            if not re.fullmatch(r'[0-9]{1,5}',length) or int(length)>8192 or req.headers.get('transfer-encoding'):return err(413)
-            if req.url.path in ('/api/private/pin','/api/private/day') and req.headers.get('content-type','').split(';')[0]!='application/json':return err(415)
-        # One bounded provider operation per instance; no shared token/session races.
-        locked=req.url.path in ('/api/private/day','/api/private/pin','/api/private/refresh')
-        if locked and not operation_lock.acquire(blocking=False):return err(503)
-        try:
-            res=await call_next(req)
-            clock.remaining(req.state.cutoff)
-        except Exception:return err(503)
-        finally:
-            if locked:operation_lock.release()
-        return secure(res)
+    class BoundaryMiddleware:
+        def __init__(self,inner):self.inner=inner
+        async def __call__(self,scope,receive,send):
+            if scope['type']!='http':
+                await self.inner(scope,receive,send);return
+            req=Request(scope,receive=receive)
+            try:req.state.cutoff=await run_in_threadpool(verify,req)
+            except Stop:
+                await err(401)(scope,receive,send);return
+            if req.method not in ('GET','HEAD','POST','PUT','DELETE'):
+                await err(405)(scope,receive,send);return
+            if req.method in ('POST','PUT','DELETE'):
+                if req.headers.getlist('origin')!=[origin] or req.headers.getlist('x-pulse-csrf')!=[csrf]:
+                    await err(403)(scope,receive,send);return
+            body_endpoint=((req.method=='POST' and req.url.path=='/api/private/day')
+                           or (req.method in ('PUT','DELETE') and req.url.path=='/api/private/pin'))
+            max_bytes=8192 if body_endpoint else 0
+            if req.headers.getlist('transfer-encoding'):
+                await err(413)(scope,receive,send);return
+            lengths=req.headers.getlist('content-length')
+            if len(lengths)>1:
+                await err(400)(scope,receive,send);return
+            declared=None
+            if len(lengths)==1:
+                raw_len=lengths[0].strip()
+                if not re.fullmatch(r'[0-9]+',raw_len):
+                    await err(400)(scope,receive,send);return
+                declared=int(raw_len)
+                if declared>8192:
+                    await err(413)(scope,receive,send);return
+                if declared>max_bytes:
+                    await err(400)(scope,receive,send);return
+            if req.method in ('POST','PUT','DELETE') and req.url.path in ('/api/private/pin','/api/private/day'):
+                cts=req.headers.getlist('content-type')
+                if len(cts)!=1 or cts[0].split(';',1)[0].strip().lower()!='application/json':
+                    await err(415)(scope,receive,send);return
+            body=bytearray()
+            while True:
+                event=await receive()
+                if event['type']=='http.disconnect':
+                    await err(400)(scope,receive,send);return
+                if event['type']=='http.request':
+                    chunk=event.get('body',b'')
+                    if type(chunk) is not bytes:
+                        await err(400)(scope,receive,send);return
+                    if len(body)+len(chunk)>8192:
+                        await err(413)(scope,receive,send);return
+                    if max_bytes==0 and chunk:
+                        await err(400)(scope,receive,send);return
+                    body.extend(chunk)
+                    if not event.get('more_body',False):break
+            if declared is not None and len(body)!=declared:
+                await err(400)(scope,receive,send);return
+            replayed=False
+            async def replay():
+                nonlocal replayed
+                if not replayed:
+                    replayed=True
+                    return {'type':'http.request','body':bytes(body),'more_body':False}
+                return await receive()
+            # One bounded provider operation per instance; no shared token/session races.
+            locked=req.url.path in ('/api/private/day','/api/private/pin','/api/private/refresh')
+            if locked and not operation_lock.acquire(blocking=False):
+                await err(503)(scope,receive,send);return
+            messages=[]
+            async def capture_send(message):messages.append(message)
+            try:
+                await self.inner(scope,replay,capture_send)
+                clock.remaining(scope['state']['cutoff'])
+            except Exception:
+                await err(503)(scope,receive,send);return
+            finally:
+                if locked:operation_lock.release()
+            sec_lower={k.lower().encode():v.encode() for k,v in SECURITY.items()}
+            for msg in messages:
+                if msg['type']=='http.response.start':
+                    headers=[(k,v) for k,v in msg.get('headers',[]) if k.lower() not in sec_lower]
+                    headers.extend(sec_lower.items())
+                    msg={**msg,'headers':headers}
+                await send(msg)
+    app.add_middleware(BoundaryMiddleware)
     @app.exception_handler(Stop)
     async def stop(req,exc):return err(503)
     # Do not reflect validation inputs (which might contain notes).

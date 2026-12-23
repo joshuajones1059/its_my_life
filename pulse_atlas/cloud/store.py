@@ -1,7 +1,7 @@
 """One isolated control document, native Firestore transactions; no DB/doc creation."""
 from dataclasses import dataclass,asdict,fields
 from contextvars import ContextVar
-import json,re
+import collections,json,re
 import grpc
 from google.api_core import exceptions as exc
 from google.cloud.firestore_v1.types import Document,Value,Write,Precondition,CommitRequest
@@ -9,10 +9,19 @@ from google.cloud.firestore_v1.services.firestore import FirestoreClient
 from google.cloud.firestore_v1.services.firestore.transports.grpc import FirestoreGrpcTransport
 from google.auth.transport.grpc import secure_authorized_channel
 from google.auth.transport.requests import Request
-from .contract import Control,Meta,LEASE_SECONDS,ATTEMPT_SECONDS,trustworthy_meta
+from .contract import Control,Meta,LEASE_SECONDS,ATTEMPT_SECONDS,trustworthy_meta,valid_meta,version
 from .providers import Stop,Ambiguous,json_object
 TICKET=ContextVar('pulse_commit_ticket',default=None)
 class Cutoff(Stop):pass
+
+class _CallDetails(
+    collections.namedtuple(
+        '_CallDetails',
+        ('method','timeout','metadata','credentials','wait_for_ready','compression'),
+    ),
+    grpc.ClientCallDetails,
+):
+    pass
 
 class DispatchGuard(grpc.UnaryUnaryClientInterceptor):
     def intercept_unary_unary(self,continuation,details,request):
@@ -20,8 +29,11 @@ class DispatchGuard(grpc.UnaryUnaryClientInterceptor):
             ticket=TICKET.get()
             if ticket is None:raise Cutoff('unadmitted commit')
             clock,cutoff=ticket
-            try:clock.remaining(cutoff)
+            try:rem=clock.remaining(cutoff)
             except Stop:raise Cutoff('dispatch cutoff') from None
+            timeout=rem if details.timeout is None else min(details.timeout,rem)
+            details=_CallDetails(details.method,timeout,details.metadata,details.credentials,
+                                 getattr(details,'wait_for_ready',None),getattr(details,'compression',None))
         return continuation(details,request)
 
 def sdk_client(credentials,auth_request=None):
@@ -53,6 +65,8 @@ class State:
     retired:tuple=()
 
 def hexhash(s):return type(s) is str and bool(re.fullmatch('[0-9a-f]{64}',s))
+def eligible_meta(m):
+    return valid_meta(m) and m.trashed is False and m.downloadable is True and m.mime=='text/csv'
 def ref_valid(r,run,epoch,seq):
     if not isinstance(r,Ref):return False
     m=re.fullmatch(re.escape(run+'/'+epoch+'/')+r'([1-9][0-9]{0,18})',r.name) if isinstance(r.name,str) else None
@@ -69,14 +83,17 @@ def check(s,permit,file_id,epoch,generation,now=None):
         or not 0<=c.accepted_version<=c.highest<2**63 or c.state not in ('AUTHORIZED','UNVERIFIED','CHECKING','DENIED','RECOVERY_LOCKED')
         or c.content_status not in ('NONE','CHECKING','REJECTED','CONTENT_REJECTED_AUTHORIZED','PENDING_VALIDATION','ACCEPTED','METADATA_ONLY','ELIGIBLE_FOR_SEPARATE_ACCEPTANCE')
         or c.classification not in (None,'SUCCESS','TRANSIENT','UNVERIFIED','DENIED')
-        or c.high_digest is not None and not hexhash(c.high_digest)
+        or c.high_digest is not None and (c.highest==0 or c.high_meta is None or not hexhash(c.high_digest))
+        or c.high_meta is not None and c.high_digest is not None and c.high_meta.sha256 is not None and c.high_meta.sha256!=c.high_digest
         or c.lease is not None and type(c.lease)is not int
         or c.state=='AUTHORIZED' and c.lease is None
         or c.state!='AUTHORIZED' and c.lease is not None
         or c.state=='CHECKING' and (not c.fence or type(c.start)is not int or type(c.deadline)is not int or c.deadline!=c.start+40)
-        or c.high_meta is not None and (c.high_meta.id!=file_id or str(c.highest)!=c.high_meta.version or not trustworthy_meta(c.high_meta))
+        or c.high_meta is not None and (c.high_meta.id!=file_id or version(c.high_meta)!=c.highest or not trustworthy_meta(c.high_meta))
         or not isinstance(s.retired,tuple) or len(s.retired)>16):raise Stop('incompatible control')
     if c.state=='AUTHORIZED':
+        if c.highest<=0 or c.high_meta is None or not eligible_meta(c.high_meta):
+            raise Stop('invalid source evidence')
         if (any(type(v)is not int for v in (c.lease_origin,c.start,c.deadline,c.evidence_time))
             or c.lease!=c.lease_origin+LEASE_SECONDS or c.deadline!=c.start+ATTEMPT_SECONDS
             or not c.start<=c.evidence_time<c.deadline or c.prior_lease is not None
@@ -84,7 +101,9 @@ def check(s,permit,file_id,epoch,generation,now=None):
             or c.result_fence!=c.fence or c.classification not in ('SUCCESS','TRANSIENT')
             or now is not None and (c.evidence_time>now or c.lease_origin>now)):
             raise Stop('invalid lease provenance')
-        if c.classification=='SUCCESS' and (c.media_completed!=c.lease_origin or not c.start<=c.lease_origin<=c.evidence_time):
+        if c.classification=='SUCCESS' and (c.media_completed!=c.lease_origin or not c.start<=c.lease_origin<=c.evidence_time
+                                          or c.high_digest is None
+                                          or c.content_status not in ('PENDING_VALIDATION','ACCEPTED','METADATA_ONLY','CONTENT_REJECTED_AUTHORIZED','ELIGIBLE_FOR_SEPARATE_ACCEPTANCE')):
             raise Stop('invalid lease origin')
         if c.classification=='TRANSIENT' and (c.media_completed is not None or c.lease_origin>c.start):
             raise Stop('invalid retained lease')
@@ -105,7 +124,9 @@ def check(s,permit,file_id,epoch,generation,now=None):
     if s.current:
         r=s.current
         if (r.generation is None or r.version!=c.accepted_version or
-            (r.name,r.generation,r.digest)!=(c.accepted_name,c.accepted_generation,c.accepted_digest)):raise Stop('accepted reference')
+            (r.name,r.generation,r.digest)!=(c.accepted_name,c.accepted_generation,c.accepted_digest) or
+            r.version==c.highest and (c.high_digest!=r.raw_digest or c.high_meta is None or
+                                      c.high_meta.sha256 is not None and c.high_meta.sha256!=r.raw_digest)):raise Stop('accepted reference')
     elif c.accepted_version!=0 or any(x is not None for x in (c.accepted_name,c.accepted_generation,c.accepted_digest)) or c.content_status in ('ACCEPTED','METADATA_ONLY'):
         raise Stop('missing accepted reference')
     return s

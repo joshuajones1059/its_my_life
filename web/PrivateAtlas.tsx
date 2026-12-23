@@ -98,8 +98,9 @@ export function PrivateAtlas({cloud=false}:{cloud?:boolean}){
  const hidden=useRef(cloud&&document.visibilityState!=="visible");
  const cloudSession=useRef(true);
  const pinFlight=useRef(false);
+ const pendingRefresh=useRef(false);
  const pending=useRef<{key:string;operation:string} | null>(null);
- const clearCloud=useCallback((reset=false)=>{if(!cloud)return;document.documentElement.classList.add("pulse-concealed");requestSeq.current++;cloudDeadline.current={mono:0,wall:0};pending.current=null;setDay(undefined);setBusy(false);setSelected("");setFocus(null);if(reset){setDate("");setMeter("")}},[cloud]);
+ const clearCloud=useCallback((reset=false)=>{if(!cloud)return;document.documentElement.classList.add("pulse-concealed");requestSeq.current++;cloudDeadline.current={mono:0,wall:0};pending.current=null;pendingRefresh.current=false;setDay(undefined);setBusy(false);setSelected("");setFocus(null);if(reset){setDate("");setMeter("")}},[cloud]);
  useLayoutEffect(()=>{
    if(!cloud)return;
    const d=cloudDeadline.current;
@@ -111,8 +112,8 @@ export function PrivateAtlas({cloud=false}:{cloud?:boolean}){
    if(!cloud)return;
    const guard=()=>{const d=cloudDeadline.current;if(d.mono&&(performance.now()>=d.mono||Date.now()>=d.wall))clearCloud()};
    const conceal=()=>{hidden.current=true;clearCloud(true)};
-   const visibility=()=>{if(document.visibilityState!=="visible")conceal();else{hidden.current=false;void refreshRef.current()}};
-   const show=()=>{hidden.current=document.visibilityState!=="visible";if(!hidden.current)void refreshRef.current()};
+   const visibility=()=>{if(document.visibilityState!=="visible")conceal();else{hidden.current=false;if(pinFlight.current)pendingRefresh.current=true;else void refreshRef.current()}};
+   const show=()=>{hidden.current=document.visibilityState!=="visible";if(!hidden.current){if(pinFlight.current)pendingRefresh.current=true;else void refreshRef.current()}};
    const t=window.setInterval(guard,250);
    document.addEventListener("visibilitychange",visibility);window.addEventListener("pagehide",conceal);window.addEventListener("pageshow",show);
    return()=>{clearInterval(t);document.removeEventListener("visibilitychange",visibility);window.removeEventListener("pagehide",conceal);window.removeEventListener("pageshow",show)};
@@ -209,7 +210,13 @@ export function PrivateAtlas({cloud=false}:{cloud?:boolean}){
      if(cloud&&cloudSession.current&&!hidden.current&&seq===requestSeq.current){clearCloud();setError("Pin outcome not displayed. Refresh before editing again.");}
      throw err;
    } finally {
-     if(cloud)pinFlight.current=false;
+     if(cloud){
+       pinFlight.current=false;
+       if(pendingRefresh.current){
+         pendingRefresh.current=false;
+         if(cloudSession.current&&!hidden.current)void refreshRef.current();
+       }
+     }
      setPinBusy(false);
    }
  }

@@ -102,6 +102,26 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(e.outcome,Outcome.DENIED)
     def test_trustworthy_version_survives_invalid_media(self):
         c=check();p=publish(c,success(c,payload=None));self.assertEqual(p.highest,10);self.assertEqual(p.accepted_version,9);self.assertFalse(effective(p,251))
+    def test_invalid_media_not_masked_by_transient_failure(self):
+        c=check()
+        trunc=evaluate(c,before=META,payload=DATA[:-1],media_time=246,complete=249,failure=Outcome.TRANSIENT)
+        self.assertEqual(trunc.outcome,Outcome.UNVERIFIED)
+        self.assertFalse(effective(publish(c,trunc),251))
+        bad_sum=evaluate(c,before=META,payload=b"x"*len(DATA),media_time=246,complete=249,failure=Outcome.TRANSIENT)
+        self.assertEqual(bad_sum.outcome,Outcome.UNVERIFIED)
+        self.assertFalse(effective(publish(c,bad_sum),251))
+        valid_meta=replace(META,sha256=None,md5=None)
+        prior=check(replace(BASE,highest=10,high_meta=valid_meta,high_digest="0"*64))
+        mismatch=evaluate(prior,before=valid_meta,payload=DATA,media_time=246,complete=249,failure=Outcome.TRANSIENT)
+        self.assertEqual(mismatch.outcome,Outcome.UNVERIFIED)
+        self.assertFalse(effective(publish(prior,mismatch),251))
+        ok=evaluate(c,before=META,payload=DATA,media_time=246,complete=249,failure=Outcome.TRANSIENT)
+        self.assertEqual(ok.outcome,Outcome.TRANSIENT)
+        retained=publish(c,ok)
+        self.assertEqual(retained.lease,295)
+        self.assertIsNone(retained.high_digest)
+        denied=evaluate(c,before=META,payload=DATA[:-1],media_time=246,complete=249,failure=Outcome.DENIED)
+        self.assertEqual(denied.outcome,Outcome.DENIED)
 
 class Timing(unittest.TestCase):
     def test_checking_and_ambiguous_barrier(self):

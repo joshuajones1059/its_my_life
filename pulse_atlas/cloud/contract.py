@@ -177,24 +177,34 @@ def evaluate(c, *, before=None, payload=None, after=None, media_time=None,
             dispute=True
     if dispute or failure is Outcome.DENIED:return result(Outcome.DENIED,"SOURCE_DISPUTE_OR_DENIED")
     if invalid:return result(Outcome.UNVERIFIED,"INVALID_METADATA")
+    digest=None
+    if payload is not None:
+        if type(payload) is not bytes or before is None:
+            return result(Outcome.UNVERIFIED,"MISSING_MEDIA_EVIDENCE")
+        if type(media_time) is not int or c.start is None or not(c.start <= media_time <= complete):
+            return result(Outcome.UNVERIFIED,"INVALID_EVIDENCE_TIME")
+        if len(payload)!=before.size or not 0<len(payload)<=MAX_BYTES:
+            return result(Outcome.UNVERIFIED,"INCOMPLETE_MEDIA")
+        digest=hashlib.sha256(payload).hexdigest()
+        md5=hashlib.md5(payload).hexdigest()
+        expected_meta=hm if version(before)==h and hm is not None else before
+        if ((expected_meta.sha256 is not None and expected_meta.sha256!=digest)
+            or (expected_meta.md5 is not None and expected_meta.md5!=md5)):
+            return result(Outcome.UNVERIFIED,"CHECKSUM_MISMATCH")
+        if after is not None and before != after:
+            return result(Outcome.UNVERIFIED,"UNSTABLE_METADATA")
+        if hd is not None and version(before)==h and hd!=digest:
+            if after is not None and before == after:
+                return result(Outcome.DENIED,"SAME_VERSION_DIGEST_DISPUTE")
+            return result(Outcome.UNVERIFIED,"CHECKSUM_MISMATCH")
+    if before is not None and after is not None and before != after:
+        return result(Outcome.UNVERIFIED,"UNSTABLE_METADATA")
     if failure is not None:
         if failure not in {Outcome.DENIED,Outcome.TRANSIENT,Outcome.UNVERIFIED}:
             return result(Outcome.UNVERIFIED,"NO_TERMINAL_OUTCOME")
         return result(failure,"CLASSIFIED_FAILURE")
     if before is None or after is None or type(payload) is not bytes:
         return result(Outcome.UNVERIFIED,"MISSING_MEDIA_EVIDENCE")
-    if before != after:
-        return result(Outcome.UNVERIFIED,"UNSTABLE_METADATA")
-    if type(media_time) is not int or c.start is None or not(c.start <= media_time <= complete):
-        return result(Outcome.UNVERIFIED,"INVALID_EVIDENCE_TIME")
-    if len(payload)!=before.size or not 0<len(payload)<=MAX_BYTES:
-        return result(Outcome.UNVERIFIED,"INCOMPLETE_MEDIA")
-    digest=hashlib.sha256(payload).hexdigest()
-    if ((hm.sha256 is not None and hm.sha256!=digest)
-        or (hm.md5 is not None and hm.md5!=hashlib.md5(payload).hexdigest())):
-        return result(Outcome.UNVERIFIED,"CHECKSUM_MISMATCH")
-    if hd is not None and hd!=digest:
-        return result(Outcome.DENIED,"SAME_VERSION_DIGEST_DISPUTE")
     hd=digest
     return result(Outcome.SUCCESS,"FULL_MEDIA_VERIFIED",True,
                   "ELIGIBLE_FOR_SEPARATE_ACCEPTANCE" if content_valid else "CONTENT_REJECTED_AUTHORIZED")

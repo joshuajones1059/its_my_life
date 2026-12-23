@@ -12,3 +12,16 @@
 !pulse_atlas/**
 **/__pycache__/
 **/*.pyc
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*.sqlite
+**/*.sqlite3
+**/*.db
+**/*.csv
+**/*.log
+**/*.pyo
+**/.DS_Store

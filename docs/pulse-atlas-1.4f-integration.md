@@ -81,13 +81,16 @@ with one guarded Commit. Unknown outcomes use exact receipt inspection without
 blind retry. Response disclosure requires current unchanged authority. Restored
 control must never reauthorize on its archived lease; durable `lease_origin`
 binds original media completion through transient retention. Older state records
-that lack this exact schema fail closed; no earlier candidate has been deployed.
+that lack this exact schema fail closed; no production candidate has been deployed
+(only ephemeral, torn-down synthetic feasibility trials have run).
 
 `Dockerfile.feasibility` is an isolated, non-root, single-worker image candidate
 with pinned base image digests (2026-12-22) and `tzdata==2026.2` included in
 `requirements-cloud.txt` so `ZoneInfo("America/New_York")` resolves on slim
-Linux with `--only-binary=:all:`. Build context allowlist excludes data, local
-caches, secrets and test artifacts. The synthetic-only factory requires a
+Linux with `--only-binary=:all:`. Builds use tracked files only, and the build
+context allowlist pairs broad source-tree rules with explicit sensitive-file
+pattern exclusions (`**/.env*`, `**/*.key`, `**/*.pem`, `**/*.p12`, `**/*.pfx`,
+`**/*.sqlite*`, `**/*.db`, `**/*.csv`, `**/*.log`, caches, and test artifacts). The synthetic-only factory requires a
 mounted exact 64-hex-character fixture key, explicit
 run/project/service/region/audience binding, exact owner subject/email,
 preinitialized state and immutable image. Remote Cloud Build under a dedicated
@@ -121,7 +124,15 @@ Verified live against isolated Google Cloud resources (then torn down cleanly):
   day reads (`320–400 ms`), and live transactional pin writes with `APPLIED`
   receipts (`390–482 ms`, zero container errors).
 
-Still unverified / pending before any merge or production deployment decision:
+- Interim billing check (2026-12-23, subject to normal reporting lag): `$0.06`
+  gross MTD (`$0.05` prior Dec 14 Cloud Build + `$0.01` Dec 22 Run 1/Run 2 Cloud
+  Run; `$0.15` monthly forecast vs `$3.00` ceiling / `$1.00` alert). F11 final
+  lagged billing reconciliation remains open.
+
+Merge vs. production authorization: merging this experimental branch covers only
+the isolated synthetic candidate (local `/private` API/UI and collector remain
+unchanged). Authorization to operate on genuine household data or deploy a
+production candidate remains gated on the remaining empirical gates below:
 F04 rclone continuity, F05 changed-content & reader-revocation denial drill,
 F06 sweep & fault injection, F07 conflicting-generation / stale-authority /
 ambiguous-commit fault drills, F08 resident memory (RSS) measurement, F09 iPhone

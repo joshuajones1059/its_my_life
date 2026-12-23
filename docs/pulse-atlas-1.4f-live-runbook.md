@@ -185,7 +185,12 @@ support the API approach, not a claim current account permissions or services pa
     **390–482 ms** with `APPLIED` receipt persistence (`1` day doc, `2` live
     pins, `3` `APPLIED` receipts, zero container errors).
   - Minor note: browser `/favicon.ico` logged two non-blocking `404` responses.
-- **Pending empirical gates:** F04 rclone continuity, F05 changed-content and
+  - Interim billing observation (2026-12-23, reporting lag still applies):
+    `$0.06` gross MTD (`$0.05` prior Dec 14 Cloud Build + `$0.01` Dec 22 Run 1 /
+    Run 2 Cloud Run; `$0.15` Dec forecast vs `$3.00` ceiling / `$1.00` alert;
+    `$299.95` trial credits remaining).
+- **Pending empirical gates (required before genuine-household / production
+  authorization):** F04 rclone continuity, F05 changed-content and
   reader-revocation denial drill, F06 sweep and fault injection, F07
   conflicting-generation / stale-authority / ambiguous-commit fault drills,
   F08 resident memory (RSS) measurement, F09 iPhone Safari portrait

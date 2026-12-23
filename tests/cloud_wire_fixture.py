@@ -101,7 +101,9 @@ class Loop:
 class Wire:
     def __init__(self,client):self.client=client;self.token=b""
     def read(self,k):
-        try:d=self.client.get_document(request={'name':PREFIX+k,'transaction':self.token},retry=None,timeout=2)
+        req={'name':PREFIX+k}
+        if self.token:req['transaction']=self.token
+        try:d=self.client.get_document(request=req,retry=None,timeout=2)
         except exc.NotFound:return None,None
         return json.loads(d.fields['v'].string_value),d.update_time
     def once(self,changes,now,cutoff):

@@ -5,7 +5,7 @@ A restored control is never serving authority, and no lease is inherited.
 from dataclasses import dataclass,replace
 import re
 from .contract import Control,Meta,trustworthy_meta
-from .store import State,Ref,hexhash
+from .store import State,Ref,hexhash,eligible_meta
 from .coordinator import digest,decode_revision
 from .providers import Stop
 
@@ -47,7 +47,7 @@ def prepare_locked(e,*,old_bytes,new_bytes,new_generation,expected_note_digest,e
     if (not re.fullmatch(re.escape(e.run+'/'+e.old_epoch+'/')+r'[1-9][0-9]{0,18}',r.name)
         or type(r.generation)is not int or r.generation<=0
         or digest(old_bytes)!=r.digest or old_bytes!=new_bytes
-        or r.version==e.highest and r.raw_digest!=e.highest_digest):raise Stop('recovery copy mismatch')
+        or r.version==e.highest and (r.raw_digest!=e.highest_digest or not eligible_meta(e.highest_meta))):raise Stop('recovery copy mismatch')
     decode_revision(new_bytes,r,meters)
     new=replace(r,name=e.run+'/'+e.new_epoch+'/1',generation=new_generation,fence=e.new_epoch,end=0)
     control=Control(epoch=e.new_epoch,generation=e.source_generation,file_id=e.file_id,state='RECOVERY_LOCKED',

@@ -116,3 +116,83 @@ class Browser(unittest.TestCase):
         self.lab.loop.set(name[len(fixture.fixture.PREFIX):],{'invalid':True})
         self.assertEqual(self.put().json()['generation'],1)
         self.assertEqual(self.day().status_code,503)
+    def test_corrupted_authorized_states_rejected(self):
+        self.assertEqual(self.refresh().status_code,200)
+        base=asdict(self.lab.state())
+        cases=[]
+        c1=json.loads(json.dumps(base));c1['control']['high_digest']='0'*64;c1['control']['high_meta']['sha256']=None;cases.append(c1)
+        c2=json.loads(json.dumps(base));c2['control']['high_meta']['trashed']=True;cases.append(c2)
+        c3=json.loads(json.dumps(base));c3['control']['high_meta']=None;c3['control']['high_digest']=None;cases.append(c3)
+        c4=json.loads(json.dumps(base));c4['control']['high_meta']['sha256']='0'*64;cases.append(c4)
+        for bad in cases:
+            self.lab.loop.set(fixture.RUN,bad)
+            self.assertEqual(self.day().status_code,503)
+            self.assertEqual(self.put().status_code,503)
+    def test_legitimate_higher_version_preserved(self):
+        self.assertEqual(self.refresh().status_code,200)
+        self.lab.session.ver=2
+        self.lab.session.data=fixture.DATA.replace(b'0.023',b'-1')
+        self.assertEqual(self.lab.co.refresh(),'CONTENT_REJECTED')
+        s=self.lab.state()
+        self.assertEqual(s.control.highest,2)
+        self.assertEqual(s.control.accepted_version,1)
+        self.assertEqual(self.day().status_code,200)
+        self.assertEqual(self.put().status_code,200)
+    def test_asgi_chunked_body_limit_and_header_hygiene(self):
+        import asyncio
+        self.assertEqual(self.refresh().status_code,200)
+        async def asgi_call(method,path,extra_headers,chunks):
+            hdrs=[(k.lower().encode(),v.encode()) for k,v in [('host',URL.removeprefix('https://')),*extra_headers]]
+            scope={'type':'http','asgi':{'version':'3.0'},'http_version':'1.1','method':method,
+                   'scheme':'https','path':path,'raw_path':path.encode(),'query_string':b'',
+                   'headers':hdrs,'server':(URL.removeprefix('https://'),443),'client':('127.0.0.1',12345)}
+            idx=0
+            async def receive():
+                nonlocal idx
+                if idx<len(chunks):
+                    c=chunks[idx];idx+=1
+                    return {'type':'http.request','body':c,'more_body':idx<len(chunks)}
+                return {'type':'http.disconnect'}
+            out=[]
+            async def send(msg):out.append(msg)
+            await self.app(scope,receive,send)
+            start=next(m for m in out if m['type']=='http.response.start')
+            return start['status'],dict(start['headers'])
+        base_write=list(self.write.items())
+        base_json=[*base_write,('content-type','application/json')]
+        # Multi-chunk > 8192 bytes without Content-Length -> 413
+        status,hdrs=asyncio.run(asgi_call('POST','/api/private/day',base_json,[b' '*4096,b' '*4096,b'x']))
+        self.assertEqual(status,413)
+        self.assertIn(b'no-store',hdrs[b'cache-control'])
+        # Multi-chunk <= 8192 bytes without Content-Length -> 200
+        status,_=asyncio.run(asgi_call('POST','/api/private/day',base_json,[b'{"da',b'y":"2025-12-31"}']))
+        self.assertEqual(status,200)
+        # Duplicate/ambiguous Content-Length -> 400
+        status,_=asyncio.run(asgi_call('POST','/api/private/day',[*base_json,('content-length','2'),('content-length','2')],[b'{}']))
+        self.assertEqual(status,400)
+        # Invalid Content-Length -> 400
+        status,_=asyncio.run(asgi_call('POST','/api/private/day',[*base_json,('content-length','abc')],[b'{}']))
+        self.assertEqual(status,400)
+        # Content-Length smaller than actual body -> 400
+        status,_=asyncio.run(asgi_call('POST','/api/private/day',[*base_json,('content-length','2')],[b'{"day":"2025-12-31"}']))
+        self.assertEqual(status,400)
+        # Declared small but actual > 8192 -> 413
+        status,_=asyncio.run(asgi_call('POST','/api/private/day',[*base_json,('content-length','10')],[b'a'*8193]))
+        self.assertEqual(status,413)
+        # Unexpected body on GET /api/private/session -> 400 (with and without Content-Length)
+        status,_=asyncio.run(asgi_call('GET','/api/private/session',list(self.header.items()),[b'x']))
+        self.assertEqual(status,400)
+        status,_=asyncio.run(asgi_call('GET','/api/private/session',[*self.header.items(),('content-length','1')],[b'x']))
+        self.assertEqual(status,400)
+        # Unexpected body on bodyless POST /api/private/refresh -> 400, zero new provider calls
+        calls_before=len(self.lab.session.calls)
+        status,_=asyncio.run(asgi_call('POST','/api/private/refresh',base_write,[b'x']))
+        self.assertEqual(status,400)
+        status,_=asyncio.run(asgi_call('POST','/api/private/refresh',[*base_write,('content-length','1')],[b'x']))
+        self.assertEqual(status,400)
+        self.assertEqual(len(self.lab.session.calls),calls_before)
+        # Transfer-Encoding rejected on GET and POST -> 413
+        status,_=asyncio.run(asgi_call('GET','/api/private/session',[*self.header.items(),('transfer-encoding','chunked')],[b'']))
+        self.assertEqual(status,413)
+        status,_=asyncio.run(asgi_call('POST','/api/private/day',[*base_json,('transfer-encoding','chunked')],[b'{}']))
+        self.assertEqual(status,413)

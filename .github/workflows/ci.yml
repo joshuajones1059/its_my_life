@@ -43,6 +43,7 @@ jobs:
           chrome=$(command -v google-chrome)
           PULSE_CHROME="$chrome" npm run test:browser
           PULSE_CHROME="$chrome" npm run test:browser:private
+          PULSE_CHROME="$chrome" npm run test:browser:cloud
           node tests/browser-smoke.cjs dist "$chrome"
       - name: Test the standalone preview from disk
         shell: bash

@@ -72,3 +72,85 @@ test("pin save and remove through cloud application and real rendered interface"
  await page.getByLabel("Choose interval").selectOption("76");
  assert.equal(await page.getByRole("textbox",{name:"Note",exact:true}).inputValue(),"");
 });
+test("pagehide conceals and clears private view; pageshow restores via fresh refresh",async t=>{
+ const page=await open(t);
+ await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent("pagehide")));
+ await page.getByRole("heading",{name:"Daily orbit · 96 quarters"}).waitFor({state:"hidden"});
+ assert.equal(await page.evaluate(()=>document.documentElement.classList.contains("pulse-concealed")),true);
+ const restored=page.waitForResponse(r=>r.url().endsWith("/api/private/day")&&r.status()===200);
+ await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent("pageshow")));
+ assert.equal((await restored).status(),200);
+ await page.getByRole("heading",{name:"Daily orbit · 96 quarters"}).waitFor({state:"visible"});
+});
+test("visibilitychange conceals and clears private view; visibility return refreshes",async t=>{
+ const page=await open(t);
+ await page.evaluate(()=>{
+   window.__vis="hidden";
+   Object.defineProperty(document,"visibilityState",{configurable:true,get:()=>window.__vis});
+   document.dispatchEvent(new Event("visibilitychange"));
+ });
+ await page.getByRole("heading",{name:"Daily orbit · 96 quarters"}).waitFor({state:"hidden"});
+ assert.equal(await page.evaluate(()=>document.documentElement.classList.contains("pulse-concealed")),true);
+ const restored=page.waitForResponse(r=>r.url().endsWith("/api/private/day")&&r.status()===200);
+ await page.evaluate(()=>{window.__vis="visible";document.dispatchEvent(new Event("visibilitychange"))});
+ assert.equal((await restored).status(),200);
+ await page.getByRole("heading",{name:"Daily orbit · 96 quarters"}).waitFor({state:"visible"});
+});
+test("rendered lease expiry conceals and clears private view",async t=>{
+ const page=await open(t);
+ await page.route("**/api/private/day",async route=>{
+   const res=await route.fetch();const body=await res.json();body.valid_for_ms=600;
+   await route.fulfill({response:res,json:body});
+ });
+ await page.getByRole("button",{name:"Refresh",exact:true}).click();
+ await page.getByRole("heading",{name:"Daily orbit · 96 quarters"}).waitFor({state:"visible"});
+ await page.waitForTimeout(1000);
+ assert.equal(await page.getByRole("heading",{name:"Daily orbit · 96 quarters"}).count(),0);
+ assert.equal(await page.evaluate(()=>document.documentElement.classList.contains("pulse-concealed")),true);
+});
+test("delayed pin mutation after Clear view does not resurrect private view",async t=>{
+ const page=await open(t);
+ await page.getByLabel("Choose Syracuse date").fill("2025-12-31");
+ await page.getByRole("heading",{name:"Wednesday, December 31, 2025"}).waitFor();
+ await page.getByLabel("Choose interval").selectOption("77");
+ await page.getByRole("textbox",{name:"Note",exact:true}).fill("clear during pin");
+ let release,started;
+ const pending=new Promise(r=>release=r),waiting=new Promise(r=>started=r);
+ await page.route("**/api/private/pin",async route=>{started();await pending;await route.continue()});
+ await page.getByRole("button",{name:"Save pin"}).click();
+ await waiting;
+ await page.getByRole("button",{name:"Clear view"}).click();
+ await page.getByRole("heading",{name:"Private view closed"}).waitFor();
+ release();
+ await page.waitForTimeout(500);
+ assert.equal(await page.getByRole("heading",{name:"Daily orbit · 96 quarters"}).count(),0);
+ assert.equal(await page.evaluate(()=>document.documentElement.classList.contains("pulse-concealed")),true);
+});
+test("visibility return during in-flight pin mutation queues one refresh after settlement",async t=>{
+ const page=await open(t);
+ await page.getByLabel("Choose Syracuse date").fill("2025-12-31");
+ await page.getByRole("heading",{name:"Wednesday, December 31, 2025"}).waitFor();
+ await page.getByLabel("Choose interval").selectOption("78");
+ await page.getByRole("textbox",{name:"Note",exact:true}).fill("visibility during pin");
+ let release,started;
+ const pending=new Promise(r=>release=r),waiting=new Promise(r=>started=r);
+ await page.route("**/api/private/pin",async route=>{started();await pending;await route.continue()});
+ await page.getByRole("button",{name:"Save pin"}).click();
+ await waiting;
+ await page.evaluate(()=>{
+   window.__vis="hidden";
+   Object.defineProperty(document,"visibilityState",{configurable:true,get:()=>window.__vis});
+   document.dispatchEvent(new Event("visibilitychange"));
+ });
+ await page.getByRole("heading",{name:"Daily orbit · 96 quarters"}).waitFor({state:"hidden"});
+ let dayCalls=0;
+ page.on("response",r=>{if(r.url().endsWith("/api/private/day")&&r.status()===200)dayCalls++});
+ await page.evaluate(()=>{window.__vis="visible";document.dispatchEvent(new Event("visibilitychange"))});
+ await page.waitForTimeout(200);
+ assert.equal(dayCalls,0);
+ const recovered=page.waitForResponse(r=>r.url().endsWith("/api/private/day")&&r.status()===200);
+ release();
+ assert.equal((await recovered).status(),200);
+ await page.getByRole("heading",{name:"Daily orbit · 96 quarters"}).waitFor({state:"visible"});
+ assert.equal(dayCalls,1);
+});

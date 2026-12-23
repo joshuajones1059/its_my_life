@@ -38,3 +38,17 @@ class Recovery(unittest.TestCase):
         changed=replace(self.e.highest_meta,modified=self.e.highest_meta.modified+1)
         observation=evaluate(c,before=changed,payload=fixture.DATA,after=changed,media_time=fixture.NOW,complete=fixture.NOW+1)
         self.assertEqual(observation.outcome,Outcome.DENIED)
+    def test_recovery_rejects_ineligible_same_version_meta(self):
+        with self.assertRaises(Stop):self.prepare(replace(self.e,highest_meta=replace(self.e.highest_meta,trashed=True)))
+        with self.assertRaises(Stop):self.prepare(replace(self.e,highest_meta=replace(self.e.highest_meta,downloadable=False)))
+    def test_recovery_allows_higher_observed_version(self):
+        nxt=self.e.highest+1
+        meta=replace(self.e.highest_meta,version=str(nxt),sha256='a'*64)
+        s=self.prepare(replace(self.e,highest=nxt,highest_digest='a'*64,highest_meta=meta))
+        check(s,self.lab.clock.permit,fixture.FILE,'f'*32,fixture.GEN,fixture.NOW)
+    def test_check_rejects_corrupted_recovered_state(self):
+        s=self.prepare()
+        bad_digest=replace(s,control=replace(s.control,high_digest='0'*64,high_meta=replace(s.control.high_meta,sha256=None)))
+        with self.assertRaises(Stop):check(bad_digest,self.lab.clock.permit,fixture.FILE,'f'*32,fixture.GEN,fixture.NOW)
+        bad_sha=replace(s,control=replace(s.control,high_meta=replace(s.control.high_meta,sha256='0'*64)))
+        with self.assertRaises(Stop):check(bad_sha,self.lab.clock.permit,fixture.FILE,'f'*32,fixture.GEN,fixture.NOW)
