@@ -10,3 +10,5 @@ proto-plus==1.29.0
 protobuf==7.37.1
 requests==2.34.2
 cryptography==51.0.1
+# Required for ZoneInfo("America/New_York") in slim Linux containers.
+tzdata==2026.2
