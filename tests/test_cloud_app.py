@@ -138,6 +138,29 @@ class Browser(unittest.TestCase):
         self.assertEqual(s.control.accepted_version,1)
         self.assertEqual(self.day().status_code,200)
         self.assertEqual(self.put().status_code,200)
+    def test_corrupted_status_trailing_accepted_or_transient_rejected(self):
+        self.assertEqual(self.refresh().status_code,200)
+        self.lab.session.ver=2
+        self.lab.session.data=fixture.DATA.replace(b'0.023',b'-1')
+        self.assertEqual(self.lab.co.refresh(),'CONTENT_REJECTED')
+        trailing=asdict(self.lab.state())
+        for status in ('ACCEPTED','METADATA_ONLY'):
+            bad=json.loads(json.dumps(trailing));bad['control']['content_status']=status
+            self.lab.loop.set(fixture.RUN,bad)
+            self.assertEqual(self.day().status_code,503)
+            self.assertEqual(self.put().status_code,503)
+        self.lab.loop.set(fixture.RUN,trailing)
+        self.lab.t+=5;self.lab.m+=5
+        self.lab._post_503_once()
+        self.assertEqual(self.lab.co.refresh(),'AUTHORIZED')
+        transient=asdict(self.lab.state())
+        self.assertEqual(transient['control']['classification'],'TRANSIENT')
+        self.assertEqual(transient['control']['content_status'],'REJECTED')
+        for status in ('ACCEPTED','METADATA_ONLY'):
+            bad=json.loads(json.dumps(transient));bad['control']['content_status']=status
+            self.lab.loop.set(fixture.RUN,bad)
+            self.assertEqual(self.day().status_code,503)
+            self.assertEqual(self.put().status_code,503)
     def test_asgi_chunked_body_limit_and_header_hygiene(self):
         import asyncio
         self.assertEqual(self.refresh().status_code,200)
@@ -196,3 +219,10 @@ class Browser(unittest.TestCase):
         self.assertEqual(status,413)
         status,_=asyncio.run(asgi_call('POST','/api/private/day',[*base_json,('transfer-encoding','chunked')],[b'{}']))
         self.assertEqual(status,413)
+        # Extreme-length Content-Length returns 413/400 with security headers (no 500 ValueError)
+        status,hdrs=asyncio.run(asgi_call('POST','/api/private/day',[*base_json,('content-length','9'*4301)],[b'{}']))
+        self.assertEqual(status,413)
+        self.assertIn(b'no-store',hdrs[b'cache-control'])
+        status,hdrs=asyncio.run(asgi_call('POST','/api/private/day',[*base_json,('content-length','0'*5000+'1')],[b'{}']))
+        self.assertEqual(status,400)
+        self.assertIn(b'no-store',hdrs[b'cache-control'])

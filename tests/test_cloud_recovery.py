@@ -45,7 +45,11 @@ class Recovery(unittest.TestCase):
         nxt=self.e.highest+1
         meta=replace(self.e.highest_meta,version=str(nxt),sha256='a'*64)
         s=self.prepare(replace(self.e,highest=nxt,highest_digest='a'*64,highest_meta=meta))
+        self.assertEqual(s.control.content_status,'REJECTED')
         check(s,self.lab.clock.permit,fixture.FILE,'f'*32,fixture.GEN,fixture.NOW)
+        for status in ('ACCEPTED','METADATA_ONLY'):
+            bad=replace(s,control=replace(s.control,content_status=status))
+            with self.assertRaises(Stop):check(bad,self.lab.clock.permit,fixture.FILE,'f'*32,fixture.GEN,fixture.NOW)
     def test_check_rejects_corrupted_recovered_state(self):
         s=self.prepare()
         bad_digest=replace(s,control=replace(s.control,high_digest='0'*64,high_meta=replace(s.control.high_meta,sha256=None)))

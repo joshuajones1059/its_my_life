@@ -84,7 +84,12 @@ def create_app(coordinator,verifier,*,origin,web_root):
                 raw_len=lengths[0].strip()
                 if not re.fullmatch(r'[0-9]+',raw_len):
                     await err(400)(scope,receive,send);return
-                declared=int(raw_len)
+                digits=raw_len.lstrip('0') or '0'
+                if len(digits)>4:
+                    await err(413)(scope,receive,send);return
+                if len(raw_len)>16:
+                    await err(400)(scope,receive,send);return
+                declared=int(digits)
                 if declared>8192:
                     await err(413)(scope,receive,send);return
                 if declared>max_bytes:

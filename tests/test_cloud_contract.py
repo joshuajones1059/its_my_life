@@ -122,6 +122,14 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(retained.high_digest)
         denied=evaluate(c,before=META,payload=DATA[:-1],media_time=246,complete=249,failure=Outcome.DENIED)
         self.assertEqual(denied.outcome,Outcome.DENIED)
+    def test_newly_supplied_contradictory_sha256_preserves_high_meta_consistency(self):
+        no_sha=replace(META,sha256=None)
+        c=check(replace(BASE,highest=10,high_meta=no_sha,high_digest=SHA))
+        bad=replace(META,sha256="0"*64)
+        e=evaluate(c,before=bad,complete=249)
+        self.assertEqual(e.outcome,Outcome.DENIED)
+        self.assertIsNone(e.high_meta.sha256)
+        self.assertEqual(e.high_digest,SHA)
 
 class Timing(unittest.TestCase):
     def test_checking_and_ambiguous_barrier(self):

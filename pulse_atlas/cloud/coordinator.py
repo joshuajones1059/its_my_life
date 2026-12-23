@@ -92,7 +92,7 @@ class Coordinator:
                         failure=Outcome.UNVERIFIED;break
                 e=evaluate(work,before=before,payload=payload,after=after,media_time=E,
                            complete=self.clock.now(),failure=failure)
-                if failure!=Outcome.RENEW or e.outcome==Outcome.DENIED:break
+                if failure!=Outcome.RENEW or e.reason!='NO_TERMINAL_OUTCOME':break
                 work=replace(work,highest=e.highest,high_meta=e.high_meta,high_digest=e.high_digest)
                 if self.read(c.deadline)!=s or not may_call(c,self.clock.now()):raise Stop('stale fence')
                 try:self.reader.mint(c.deadline)

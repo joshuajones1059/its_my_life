@@ -166,8 +166,10 @@ def evaluate(c, *, before=None, payload=None, after=None, media_time=None,
         elif n > h:
             h,hm,hd=n, m if trustworthy_meta(m) else None, None
         elif trustworthy_meta(m):
-            if hm is None:hm=m
-            elif known_conflict(hm,m):dispute=True
+            if hm is None:
+                if hd and m.sha256 and m.sha256!=hd:dispute=True
+                else:hm=m
+            elif known_conflict(hm,m) or (hd and m.sha256 and m.sha256!=hd):dispute=True
             else:hm=replace(hm,sha256=hm.sha256 or m.sha256,md5=hm.md5 or m.md5)
         if hm and hd and hm.sha256 and hm.sha256!=hd:dispute=True
         if not valid_meta(m):invalid=True

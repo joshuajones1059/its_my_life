@@ -298,3 +298,63 @@ class Integration(unittest.TestCase):
         self.assertEqual(state['initial'],[10.0])
         self.assertEqual(len(state['forwarded']),1)
         self.assertAlmostEqual(state['forwarded'][0],1.0,places=6)
+    def _post_sequence(self,responses):
+        orig=self.session.request;meta_calls=0;idx=0
+        def wrapped(method,url,**kw):
+            nonlocal meta_calls,idx
+            p=kw.get('params') or {}
+            if 'www.googleapis.com' in url and p.get('alt')!='media':
+                meta_calls+=1
+                if meta_calls>=2 and idx<len(responses):
+                    r=responses[idx];idx+=1
+                    if r is not None:return r
+            return orig(method,url,**kw)
+        self.session.request=wrapped
+    def test_truncated_media_plus_post_401_renewal_does_not_restore_lease(self):
+        from pulse_atlas.cloud.contract import effective
+        self.assertEqual(self.co.refresh(),'ACCEPTED')
+        self.t+=5;self.m+=5;self.session.ver=2
+        mints_before=sum('iamcredentials' in url for _,url,_ in self.session.calls)
+        self.session.fault=Resp(200,self.session.data[:-2])
+        self._post_sequence([Session.err(401,'authError'),Session.err(503,'backendError')])
+        self.assertEqual(self.co.refresh(),'UNVERIFIED')
+        mints_after=sum('iamcredentials' in url for _,url,_ in self.session.calls)
+        self.assertEqual(mints_after-mints_before,1)
+        c=self.state().control
+        self.assertIsNone(c.lease)
+        self.assertFalse(effective(c,self.t))
+    def test_bad_checksum_plus_post_401_renewal_does_not_restore_lease(self):
+        from pulse_atlas.cloud.contract import effective
+        self.assertEqual(self.co.refresh(),'ACCEPTED')
+        self.t+=5;self.m+=5;self.session.ver=2
+        mints_before=sum('iamcredentials' in url for _,url,_ in self.session.calls)
+        self.session.fault=Resp(200,b'z'*len(self.session.data))
+        self._post_sequence([Session.err(401,'authError'),Session.err(503,'backendError')])
+        self.assertEqual(self.co.refresh(),'UNVERIFIED')
+        mints_after=sum('iamcredentials' in url for _,url,_ in self.session.calls)
+        self.assertEqual(mints_after-mints_before,1)
+        c=self.state().control
+        self.assertIsNone(c.lease)
+        self.assertFalse(effective(c,self.t))
+    def test_valid_media_plus_post_401_renews_and_succeeds(self):
+        self.assertEqual(self.co.refresh(),'ACCEPTED')
+        self.t+=5;self.m+=5;self.session.ver=2
+        mints_before=sum('iamcredentials' in url for _,url,_ in self.session.calls)
+        self._post_sequence([Session.err(401,'authError')])
+        self.assertEqual(self.co.refresh(),'UNCHANGED_CONTENT')
+        mints_after=sum('iamcredentials' in url for _,url,_ in self.session.calls)
+        self.assertEqual(mints_after-mints_before,2)
+    def test_newly_supplied_contradictory_sha256_persists_denied(self):
+        from pulse_atlas.cloud.contract import effective
+        self.session.meta_fault={'sha256Checksum':None}
+        self.assertEqual(self.co.refresh(),'ACCEPTED')
+        self.assertIsNone(self.state().control.high_meta.sha256)
+        self.assertEqual(self.state().control.high_digest,digest(DATA))
+        self.t+=5;self.m+=5
+        self.session.meta_fault={'sha256Checksum':'0'*64}
+        self.assertEqual(self.co.refresh(),'DENIED')
+        c=self.state().control
+        self.assertEqual(c.state,'DENIED')
+        self.assertIsNone(c.lease)
+        self.assertIsNone(c.high_meta.sha256)
+        self.assertFalse(effective(c,self.t))

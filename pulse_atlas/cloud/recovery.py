@@ -52,7 +52,7 @@ def prepare_locked(e,*,old_bytes,new_bytes,new_generation,expected_note_digest,e
     new=replace(r,name=e.run+'/'+e.new_epoch+'/1',generation=new_generation,fence=e.new_epoch,end=0)
     control=Control(epoch=e.new_epoch,generation=e.source_generation,file_id=e.file_id,state='RECOVERY_LOCKED',
                     highest=e.highest,high_meta=e.highest_meta,high_digest=e.highest_digest,accepted_version=r.version,accepted_name=new.name,
-                    accepted_generation=new_generation,accepted_digest=r.digest,content_status='ACCEPTED')
+                    accepted_generation=new_generation,accepted_digest=r.digest,content_status='ACCEPTED' if r.version==e.highest else 'REJECTED')
     return State(e.run,0,control,seq=1,current=new)
 
 def reopen_locked(s,*,exact_locked_state,independent_owner_approval,verified_copy_still_present):

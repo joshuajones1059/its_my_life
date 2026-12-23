@@ -19,8 +19,9 @@
 **/*.p12
 **/*.pfx
 **/*.sqlite
-**/*.sqlite3
+**/*.sqlite*
 **/*.db
+**/*.db-*
 **/*.csv
 **/*.log
 **/*.pyo

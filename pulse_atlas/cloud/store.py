@@ -105,7 +105,7 @@ def check(s,permit,file_id,epoch,generation,now=None):
                                           or c.high_digest is None
                                           or c.content_status not in ('PENDING_VALIDATION','ACCEPTED','METADATA_ONLY','CONTENT_REJECTED_AUTHORIZED','ELIGIBLE_FOR_SEPARATE_ACCEPTANCE')):
             raise Stop('invalid lease origin')
-        if c.classification=='TRANSIENT' and (c.media_completed is not None or c.lease_origin>c.start):
+        if c.classification=='TRANSIENT' and (c.media_completed is not None or c.lease_origin>c.start or c.content_status!='REJECTED'):
             raise Stop('invalid retained lease')
     elif c.state=='CHECKING':
         if (c.prior_lease is None)!=(c.lease_origin is None) or c.lease_origin is not None and (type(c.lease_origin)is not int or c.prior_lease!=c.lease_origin+LEASE_SECONDS or c.lease_origin>c.start):
@@ -125,6 +125,7 @@ def check(s,permit,file_id,epoch,generation,now=None):
         r=s.current
         if (r.generation is None or r.version!=c.accepted_version or
             (r.name,r.generation,r.digest)!=(c.accepted_name,c.accepted_generation,c.accepted_digest) or
+            c.content_status in ('ACCEPTED','METADATA_ONLY') and r.version!=c.highest or
             r.version==c.highest and (c.high_digest!=r.raw_digest or c.high_meta is None or
                                       c.high_meta.sha256 is not None and c.high_meta.sha256!=r.raw_digest)):raise Stop('accepted reference')
     elif c.accepted_version!=0 or any(x is not None for x in (c.accepted_name,c.accepted_generation,c.accepted_digest)) or c.content_status in ('ACCEPTED','METADATA_ONLY'):

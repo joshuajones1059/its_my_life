@@ -90,7 +90,7 @@ with pinned base image digests (2026-12-22) and `tzdata==2026.2` included in
 Linux with `--only-binary=:all:`. Builds use tracked files only, and the build
 context allowlist pairs broad source-tree rules with explicit sensitive-file
 pattern exclusions (`**/.env*`, `**/*.key`, `**/*.pem`, `**/*.p12`, `**/*.pfx`,
-`**/*.sqlite*`, `**/*.db`, `**/*.csv`, `**/*.log`, caches, and test artifacts). The synthetic-only factory requires a
+`**/*.sqlite*`, `**/*.db`, `**/*.db-*`, `**/*.csv`, `**/*.log`, caches, and test artifacts). The synthetic-only factory requires a
 mounted exact 64-hex-character fixture key, explicit
 run/project/service/region/audience binding, exact owner subject/email,
 preinitialized state and immutable image. Remote Cloud Build under a dedicated
