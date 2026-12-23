@@ -42,6 +42,11 @@ Build from the exact reviewed branch commit using only tracked files and
 `Dockerfile.feasibility`; resolve and pin the two base image digests before build.
 The candidate includes two dependency manifests; install wheels only, test the
 image on a local Docker-capable machine or separately approved Cloud Build.
+When using Cloud Build, submit under the dedicated least-privilege build
+service account with `options.logging: CLOUD_LOGGING_ONLY` and resource-scoped
+grants only on the regional build staging bucket and dedicated Artifact
+Registry repository (no grants on the default Compute Engine service account),
+and register the staging bucket for teardown.
 Record image digest and verify the actual image, runtime UID, zoneinfo,
 read-only source boundaries, compressed asset size, startup, memory, and no token
 or fixture identifiers in logs. Never put a secret in Git, build arg, build log,
@@ -51,6 +56,16 @@ No use of genuine meter key. Enforce min instances 0, max 1, concurrency 1, one
 worker, 512 MiB initially as a feasibility target, 1 CPU and finite request timeout
 with stop margin; verify actual RSS and startup, no arbitrary cap increases.
 Use default private IAP-protected Cloud Run URL and no unauthenticated grants.
+On an org-parented project where the owner authenticates with a consumer
+`@gmail.com` account, Google's default managed IAP OAuth client treats the
+account as external and returns "You don't have access" even when
+`roles/iap.httpsResourceAccessor` is granted. Bind a single project-level
+custom External Web OAuth client via `iap_web` `accessSettings.oauthSettings`
+with authorized redirect URI
+`https://iap.googleapis.com/v1/oauth/clientIds/<CLIENT_ID>:handleRedirect`
+(keeping the client secret outside Git and chat) rather than switching to
+Identity Platform (GCIP), which deploys an extra hosted-UI Cloud Run service
+and changes the IAP `sub` claim format.
 Only the exact owner subject/email and exact signed audience are accepted by the
 app. Verify the service IAP policy and direct URL including old revisions:
 no-access/wrong-account checks must return no data. Avoid alternate paths/tags.
@@ -148,3 +163,39 @@ production unless explicitly decided after all empirical gates and review.
 Official references: signed IAP headers and Cloud Run direct IAP; Firestore
 native backups and PITR clone; Cloud Storage generation preconditions. These
 support the API approach, not a claim current account permissions or services pass.
+
+## 5. Sanitized checkpoint — 2026-12-22 synthetic trial
+
+- **Passed live (custom External OAuth Direct IAP, `us-east1`):**
+  - Unauthenticated requests redirected `302` to `accounts.google.com` with the
+    custom `client_id` and no app data; only the IAP service agent held
+    `roles/run.invoker`, and only the owner held `roles/iap.httpsResourceAccessor`.
+  - Authenticated owner ES256 IAP JWT check reached the container (no GCIP
+    hosted-UI service required, `iap.py` unchanged).
+  - Live-Firestore non-transactional `get_document` fix verified (`store.py` /
+    `pins.py` omit empty `'transaction'` oneof; `tests/cloud_wire_fixture.py`
+    tightened).
+  - Cold `POST /api/private/refresh`: **2.70s** (reader token mint → Drive
+    pre/media/post → baseline SHA-256 & opaque inventory validation →
+    create-only immutable GCS object `1.05 MiB`, `metageneration=1`, exact
+    generation match → Firestore transactional promotion to `AUTHORIZED` /
+    `ACCEPTED` / `SUCCESS`).
+  - Cached `POST /api/private/refresh`: **14–62 ms**; lease renewal: **1.94s**;
+    `POST /api/private/day`: **320–400 ms**; live `PUT /api/private/pin`:
+    **390–482 ms** with `APPLIED` receipt persistence (`1` day doc, `2` live
+    pins, `3` `APPLIED` receipts, zero container errors).
+  - Minor note: browser `/favicon.ico` logged two non-blocking `404` responses.
+- **Pending empirical gates:** F04 rclone continuity, F05 changed-content and
+  reader-revocation denial drill, F06 sweep and fault injection, F07
+  conflicting-generation / stale-authority / ambiguous-commit fault drills,
+  F08 resident memory (RSS) measurement, F09 iPhone Safari portrait
+  Wi-Fi/cellular and visibility/deadline lifecycle checks, F10 backup/restore
+  drill, F11 final 24–48h lagged gross billing review, and F12 local genuine
+  pin/key state confirmation.
+- **Teardown verified:** Temporary Cloud Run services, named Firestore
+  database, Secret Manager secret, Artifact Registry repository/images, runtime
+  and Cloud Build staging GCS buckets all deleted and read back empty (`[]`);
+  temporary IAM grants revoked; disposable synthetic Drive copy moved to Trash
+  (original synthetic fixture untouched, Trash not emptied); reusable service
+  accounts, shared APIs, and project-level custom OAuth `iap_web` setting
+  retained.

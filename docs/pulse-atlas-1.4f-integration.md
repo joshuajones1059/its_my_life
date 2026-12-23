@@ -83,21 +83,51 @@ control must never reauthorize on its archived lease; durable `lease_origin`
 binds original media completion through transient retention. Older state records
 that lack this exact schema fail closed; no earlier candidate has been deployed.
 
-`Dockerfile.feasibility` is an isolated, non-root, single-worker image candidate.
-Build context allowlist excludes data, local caches, secrets and test artifacts.
-The synthetic-only factory requires a mounted exact 64-hex-character fixture key,
-explicit run/project/service/region/audience binding, exact owner subject/email,
-preinitialized state and immutable image. No container daemon was available in
-the development environment; base images and actual startup must be verified
-before admitting live traffic. See the runbook for the single consolidated plan.
+`Dockerfile.feasibility` is an isolated, non-root, single-worker image candidate
+with pinned base image digests (2026-12-22) and `tzdata==2026.2` included in
+`requirements-cloud.txt` so `ZoneInfo("America/New_York")` resolves on slim
+Linux with `--only-binary=:all:`. Build context allowlist excludes data, local
+caches, secrets and test artifacts. The synthetic-only factory requires a
+mounted exact 64-hex-character fixture key, explicit
+run/project/service/region/audience binding, exact owner subject/email,
+preinitialized state and immutable image. Remote Cloud Build under a dedicated
+least-privilege build service account verified non-root `uid=10001`,
+`ZoneInfo("America/New_York")`, and startup. See the runbook for the
+consolidated plan and sanitized checkpoint.
 
 `run_manifest.py` is a pure validation helper, not an authorization system or
 provisioner. `recovery.py` constructs an exact new locked state from independently
 verified old and copied bytes and reviewed inventory; it never inherits authority.
 Native backup/restore, independent admin identity, actual note/tombstone
 reconciliation, epoch reservation, CAS installation, old URL fencing and
-reopening remain explicitly administered operations verified during the trial.
-No F05–F12 empirical pass, no F04 rclone continuity pass, no merge/deployment implied.
+reopening remain explicitly administered operations.
+
+## Observed 2026-12-22 synthetic trial status
+
+Verified live against isolated Google Cloud resources (then torn down cleanly):
+- Remote container build & self-check (`uid=10001`, `ZoneInfo("America/New_York")`).
+- Live-Firestore bug caught and fixed: `store.py` and `pins.py` previously sent
+  an explicit empty `'transaction': b''` oneof on non-transactional
+  `get_document` calls, which live Firestore rejected with
+  `400 Invalid transaction.`. Both now omit `'transaction'` when empty, and
+  `tests/cloud_wire_fixture.py` enforces the same check offline.
+- Cloud Run Direct IAP using a project-level custom External Web OAuth client
+  (required when a consumer `@gmail.com` owner accesses an org-parented
+  project), with unauthenticated `302` redirect denial and owner ES256 JWT
+  verification into the container.
+- Live Drive pre/media/post → immutable GCS cache object (`1.05 MiB`,
+  `metageneration=1`, exact generation match) → Firestore transactional
+  promotion (`AUTHORIZED` / `ACCEPTED` / `SUCCESS`), live `/cloud-private`
+  day reads (`320–400 ms`), and live transactional pin writes with `APPLIED`
+  receipts (`390–482 ms`, zero container errors).
+
+Still unverified / pending before any merge or production deployment decision:
+F04 rclone continuity, F05 changed-content & reader-revocation denial drill,
+F06 sweep & fault injection, F07 conflicting-generation / stale-authority /
+ambiguous-commit fault drills, F08 resident memory (RSS) measurement, F09 iPhone
+Safari portrait Wi-Fi/cellular & visibility/deadline lifecycle checks, F10
+backup/restore drill, F11 final 24–48h lagged gross billing review, and F12
+local genuine pin/key confirmation.
 
 Official API references for the candidate:
 - https://developers.google.com/workspace/drive/api/reference/rest/v3/files/get
