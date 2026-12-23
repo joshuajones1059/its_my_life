@@ -54,7 +54,9 @@ class Pins:
         if kind not in ('days','receipts') or not re.fullmatch('[a-f0-9]{64}',key):raise Stop('document identity')
         return self.store.name+'/'+kind+'/'+key
     def read(self,name,cutoff,tx=b''):
-        try:d=self.store.client.get_document(request={'name':name,'transaction':tx},retry=None,timeout=self.clock.remaining(cutoff))
+        req={'name':name}
+        if tx:req['transaction']=tx
+        try:d=self.store.client.get_document(request=req,retry=None,timeout=self.clock.remaining(cutoff))
         except exc.NotFound:return None,None
         except exc.GoogleAPICallError:raise Stop('pin state unavailable') from None
         if d.name!=name or set(d.fields)!= {'v'} or not d.update_time:raise Stop('pin document identity')

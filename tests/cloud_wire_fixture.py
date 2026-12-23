@@ -63,6 +63,8 @@ class Loop:
         return Empty()
     def get(self,r,ctx):
         with self.lock:
+            if r._pb.WhichOneof('consistency_selector')=='transaction' and not r.transaction:
+                ctx.abort(grpc.StatusCode.INVALID_ARGUMENT,'Invalid transaction.')
             docs=self.docs
             if r.transaction:
                 if r.transaction not in self.tx:ctx.abort(grpc.StatusCode.ABORTED,'unknown')

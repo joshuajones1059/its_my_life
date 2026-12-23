@@ -130,7 +130,9 @@ class Firestore:
         self.name=self.db+'/documents/pulse_feasibility_runs/'+clock.permit.run
     def validate(self,s):return check(s,self.clock.permit,self.file_id,self.epoch,self.generation,self.clock.now())
     def read(self,cutoff,transaction=b''):
-        try:d=self.client.get_document(request={'name':self.name,'transaction':transaction},retry=None,timeout=self.clock.remaining(cutoff))
+        req={'name':self.name}
+        if transaction:req['transaction']=transaction
+        try:d=self.client.get_document(request=req,retry=None,timeout=self.clock.remaining(cutoff))
         except exc.GoogleAPICallError:raise Stop('control unavailable') from None
         if d.name!=self.name or set(d.fields)!= {'v'} or not d.update_time:raise Stop('control identity')
         raw=d.fields['v'].string_value.encode()
