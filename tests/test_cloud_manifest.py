@@ -35,3 +35,51 @@ class Manifest(unittest.TestCase):
         for incomplete in (ops,ops|{'create-one-synthetic-copy'},ops|{'grant-exact-reader-file'}):
             with self.assertRaises(Stop):validate(replace(S,approved_ops=incomplete,original_fixture_id='original-fixture-only'),NOW)
         validate(replace(S,approved_ops=ops|{'create-one-synthetic-copy','grant-exact-reader-file'},original_fixture_id='original-fixture-only'),NOW)
+
+    def test_recovery_deployment_mode_positive_and_negative(self):
+        rest='pulse-feas-'+'b'*16
+        rec_ops=CORE|{'fence-old-runtime','initialize-recovery-epoch','copy-verified-cache','reopen-recovery','restore-point-in-time-clone'}
+        rec=replace(S,database=rest,restore_database=rest,service=rest,epoch='9'*32,
+                    recovery_mode=True,prior_epoch=S.epoch,prior_service=R,old_runtime_fenced=True,approved_ops=rec_ops)
+        out=validate(rec,NOW,for_deploy=True)
+        self.assertEqual(out['mode'],'recovery')
+        self.assertEqual(out['run'],R)
+        self.assertEqual(out['database'],rest)
+        self.assertEqual(out['service'],rest)
+        # Also valid with scheduled native backup restore op.
+        validate(replace(rec,approved_ops=(rec_ops-{'restore-point-in-time-clone'})|{'restore-exact-backup'}),NOW,for_deploy=True)
+        # Negative cases in recovery mode.
+        for bad in (
+            replace(rec,old_runtime_fenced=False),
+            replace(rec,prior_epoch=rec.epoch),
+            replace(rec,prior_epoch=None),
+            replace(rec,prior_service=rest),
+            replace(rec,database=R),
+            replace(rec,service=R),
+            replace(rec,approved_ops=rec_ops-{'fence-old-runtime'}),
+            replace(rec,approved_ops=rec_ops-{'restore-point-in-time-clone'}),
+        ):
+            with self.assertRaises(Stop):validate(bad,NOW,for_deploy=True)
+        # Standard mode rejects stray recovery fields.
+        for bad_std in (
+            replace(S,old_runtime_fenced=True),
+            replace(S,prior_epoch='1'*32),
+            replace(S,prior_service=R),
+        ):
+            with self.assertRaises(Stop):validate(bad_std,NOW)
+
+    def test_companion_inventory_and_admin_harness_binding(self):
+        good=replace(S,build_staging_bucket=P+'_us-east1_cloudbuild',
+                     build_service_account='fixture-build@'+P+'.iam.gserviceaccount.com',
+                     admin_harness_email='owner@example.invalid',
+                     approved_ops=CORE|{'run-admin-harness'})
+        validate(good,NOW)
+        for bad in (
+            replace(good,build_staging_bucket=S.bucket),
+            replace(good,build_staging_bucket='BAD_BUCKET'),
+            replace(good,build_service_account=S.runtime_email),
+            replace(good,build_service_account='other@other-proj.iam.gserviceaccount.com'),
+            replace(good,admin_harness_email=S.runtime_email),
+            replace(good,admin_harness_email=None),
+        ):
+            with self.assertRaises(Stop):validate(bad,NOW)

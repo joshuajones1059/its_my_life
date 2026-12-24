@@ -194,9 +194,27 @@ support the API approach, not a claim current account permissions or services pa
   reader-revocation denial drill, F06 sweep and fault injection, F07
   conflicting-generation / stale-authority / ambiguous-commit fault drills,
   F08 resident memory (RSS) measurement, F09 iPhone Safari portrait
-  Wi-Fi/cellular and visibility/deadline lifecycle checks, F10 backup/restore
-  drill, F11 final 24–48h lagged gross billing review, and F12 local genuine
-  pin/key state confirmation.
+  Wi-Fi/cellular and visibility/deadline lifecycle checks, F10a PITR clone &
+  copy-forward recovery drill, F10b scheduled native backup & restore drill,
+  F11 final 24–48h lagged gross billing review, and F12 local genuine pin/key
+  state confirmation.
+- **Revised split execution plan (post-PR #3 Run 3 engineering audit):**
+  - **Run 3A (F05–F09):** 60-minute service permit, 120-minute overall cleanup
+    deadline (stop new tests at minute 50), explicit Cloud Build staging bucket,
+    GCS soft-delete disabled on disposable buckets at creation, conservative
+    `$0.50` per-run planning allowance within the `$1.00` alert / `$3.00` gross
+    ceiling. Uses independent Firestore readbacks across the 180s refresh skip
+    window, `telemetry.py` peak-RSS logs for F08, and separate `admin_harness.py`
+    for F06/F07 fault drills.
+  - **Run 3B (F10a — PITR recovery):** Separately authorized run reserving a
+    nonexistent restore database name (created by Firestore clone), executing
+    `admin_recovery.py` copy-forward (pins + tombstones, zero old receipts, CAS
+    `RECOVERY_LOCKED` over the cloned old-epoch control doc, explicit reopen),
+    and deploying the recovered service with `PULSE_DEPLOYMENT_MODE=recovery`.
+  - **Run 3C (F10b — scheduled native backup):** Separately authorized extended
+    window to exercise scheduled daily native backup and exact backup restore.
+  - **Follow-up (F11):** 24–48h lagged gross billing reconciliation after each
+    run.
 - **Teardown verified:** Temporary Cloud Run services, named Firestore
   database, Secret Manager secret, Artifact Registry repository/images, runtime
   and Cloud Build staging GCS buckets all deleted and read back empty (`[]`);

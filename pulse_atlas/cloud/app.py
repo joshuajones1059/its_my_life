@@ -2,7 +2,7 @@
 from contextlib import asynccontextmanager
 from datetime import datetime,date,timezone,timedelta
 from pathlib import Path
-import hashlib,hmac,re,threading
+import hashlib,hmac,re,threading,time
 from urllib.parse import urlsplit
 from fastapi import FastAPI,Request,HTTPException
 from fastapi.responses import FileResponse,JSONResponse,RedirectResponse
@@ -13,6 +13,7 @@ from .contract import effective
 from .coordinator import decode_revision
 from .pins import Pins,Mutation,anchor
 from .providers import Stop,Ambiguous
+from .telemetry import elapsed_ms
 
 UTC=timezone.utc
 SECURITY={
@@ -38,8 +39,11 @@ class PinBody(BaseModel):
     operation:str=Field(min_length=32,max_length=32)
     epoch:str=Field(min_length=32,max_length=32)
 
-def create_app(coordinator,verifier,*,origin,web_root):
+def create_app(coordinator,verifier,*,origin,web_root,telemetry=None):
     co=coordinator;clock=co.clock;store=co.store;pins=Pins(store)
+    rec=co.telemetry if telemetry is None else telemetry
+    def emit(op,started,outcome):
+        if rec is not None:rec.record(op,duration_ms=elapsed_ms(started),outcome=outcome)
     u=urlsplit(origin)
     if u.scheme!='https' or not u.hostname or not u.hostname.endswith('.run.app') or u.path or u.netloc!=u.hostname or u.query or u.fragment:raise Stop('exact HTTPS origin required')
     if verifier.clock is not clock:raise Stop('identity clock mismatch')
@@ -173,9 +177,11 @@ def create_app(coordinator,verifier,*,origin,web_root):
     def logout(req:Request):return {'ok':True,'iap_session_ended':False}
     @app.post('/api/private/refresh')
     def refresh(req:Request):
+        started=time.monotonic()
         end=cutoff(req);s=co.read(end)
         # Only start a new bounded 40-second observation if the incoming IAP assertion still has time.
-        if effective(s.control,clock.now()) and s.current and s.control.lease-clock.now()>180:return {'status':'CURRENT'}
+        if effective(s.control,clock.now()) and s.current and s.control.lease-clock.now()>180:
+            emit('refresh_current',started,'current');return {'status':'CURRENT'}
         if end-clock.now()<45:raise Stop('identity window too short')
         # Coordinator's run deadline remains finite. Incoming IAP guard bounds this call as well.
         with clock.bounded(end):result=co.refresh()
@@ -184,38 +190,52 @@ def create_app(coordinator,verifier,*,origin,web_root):
         return {'status':'CHECKED'}
     @app.post('/api/private/day')
     def day(req:Request,p:DayBody):
-        day,meter=p.day,p.meter
-        s,rev,end=snapshot(req)
-        meters=sorted(rev.meters)
-        meter=meter or meters[0]
-        if meter not in meters:raise HTTPException(404,'Unknown meter')
-        now=datetime.fromtimestamp(clock.now(),UTC);latest=now.astimezone(LOCAL).date()
-        hist=rev.meters[meter];day=day or latest
-        if not hist.oldest<=day<=latest:raise HTTPException(400,'Day outside available range')
-        model=day_model(rev,meter,day,now)
-        model['comparison']=matched(model['slots'],day_model(rev,meter,day-timedelta(days=7),now)['slots'])
-        rows=pins.read_day(s,meter,day.isoformat(),end)
-        model['pins']=[dict(utc=k,**v['value']) for k,v in sorted(rows.items()) if v['value'] is not None]
-        model['pin_generations']={k:v['generation'] for k,v in rows.items()}
-        model['oldest']=hist.oldest.isoformat();model['latest']=latest.isoformat()
-        model['meters']=[{'id':m,'label':f'Meter {i+1}','oldest':rev.meters[m].oldest.isoformat()} for i,m in enumerate(meters)]
-        model['source_collected_at']=hist.latest_collected.isoformat()
-        model['source_age_seconds']=max(0,int((now-hist.latest_collected).total_seconds()))
-        model['source_modified']=rev.imported_at.isoformat()
-        rejected=s.control.content_status not in ('ACCEPTED','METADATA_ONLY')
-        model['refresh_error']='New content not accepted; authorized prior snapshot retained.' if rejected else None
-        model['stale']=rejected or model['source_age_seconds']>15*3600
-        model['historical_count']=sum(x['quality']=='ami_historical_15min' for x in model['slots'])
-        model['provisional_count']=sum(x['quality']=='near_real_time_unverified' for x in model['slots'])
-        return response(req,s,end,model)
+        started=time.monotonic()
+        try:
+            day,meter=p.day,p.meter
+            s,rev,end=snapshot(req)
+            meters=sorted(rev.meters)
+            meter=meter or meters[0]
+            if meter not in meters:raise HTTPException(404,'Unknown meter')
+            now=datetime.fromtimestamp(clock.now(),UTC);latest=now.astimezone(LOCAL).date()
+            hist=rev.meters[meter];day=day or latest
+            if not hist.oldest<=day<=latest:raise HTTPException(400,'Day outside available range')
+            model=day_model(rev,meter,day,now)
+            model['comparison']=matched(model['slots'],day_model(rev,meter,day-timedelta(days=7),now)['slots'])
+            rows=pins.read_day(s,meter,day.isoformat(),end)
+            model['pins']=[dict(utc=k,**v['value']) for k,v in sorted(rows.items()) if v['value'] is not None]
+            model['pin_generations']={k:v['generation'] for k,v in rows.items()}
+            model['oldest']=hist.oldest.isoformat();model['latest']=latest.isoformat()
+            model['meters']=[{'id':m,'label':f'Meter {i+1}','oldest':rev.meters[m].oldest.isoformat()} for i,m in enumerate(meters)]
+            model['source_collected_at']=hist.latest_collected.isoformat()
+            model['source_age_seconds']=max(0,int((now-hist.latest_collected).total_seconds()))
+            model['source_modified']=rev.imported_at.isoformat()
+            rejected=s.control.content_status not in ('ACCEPTED','METADATA_ONLY')
+            model['refresh_error']='New content not accepted; authorized prior snapshot retained.' if rejected else None
+            model['stale']=rejected or model['source_age_seconds']>15*3600
+            model['historical_count']=sum(x['quality']=='ami_historical_15min' for x in model['slots'])
+            model['provisional_count']=sum(x['quality']=='near_real_time_unverified' for x in model['slots'])
+            out=response(req,s,end,model)
+            emit('day_render',started,'ok')
+            return out
+        except BaseException:
+            emit('day_render',started,'error');raise
     def write(req,p,remove):
-        s,rev,end=snapshot(req)
-        m=Mutation(**p.model_dump(),remove=remove)
-        t=anchor(m.utc);now=datetime.fromtimestamp(clock.now(),UTC)
-        eligible=m.meter in rev.meters and rev.meters[m.meter].oldest<=t.astimezone(LOCAL).date() and t+timedelta(minutes=15)<=now
-        result=pins.mutate(s,m,end,eligible=eligible)
-        if result['outcome']!='APPLIED':raise HTTPException(409,'Pin changed; reload before editing')
-        return response(req,s,end,result)
+        started=time.monotonic();op='pin_delete' if remove else 'pin_write'
+        try:
+            s,rev,end=snapshot(req)
+            m=Mutation(**p.model_dump(),remove=remove)
+            t=anchor(m.utc);now=datetime.fromtimestamp(clock.now(),UTC)
+            eligible=m.meter in rev.meters and rev.meters[m.meter].oldest<=t.astimezone(LOCAL).date() and t+timedelta(minutes=15)<=now
+            result=pins.mutate(s,m,end,eligible=eligible)
+            if result['outcome']!='APPLIED':
+                emit(op,started,'conflict');raise HTTPException(409,'Pin changed; reload before editing')
+            out=response(req,s,end,result)
+            emit(op,started,'ok')
+            return out
+        except HTTPException:raise
+        except BaseException:
+            emit(op,started,'error');raise
     @app.put('/api/private/pin')
     def pin(req:Request,p:PinBody):return write(req,p,False)
     @app.delete('/api/private/pin')

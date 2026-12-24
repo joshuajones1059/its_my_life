@@ -59,7 +59,7 @@ class RuntimeCredentials(Credentials):
         self.expiry=datetime.fromtimestamp(token.expires,timezone.utc).replace(tzinfo=None)
 
 @contextmanager
-def open_runtime(*,permit,database,bucket,epoch,source_generation,file_id,reader_email,runtime_email,key,expected_key_hash,baseline_digest,meters,project_number=None):
+def open_runtime(*,permit,database,bucket,epoch,source_generation,file_id,reader_email,runtime_email,key,expected_key_hash,baseline_digest,meters,project_number=None,telemetry=None):
     """Explicit invocation after owner approval. No resource creation, no static keys.
     Yields a Coordinator for registered synthetic fixtures, not an HTTP handler."""
     clock=Clock(permit)
@@ -75,7 +75,7 @@ def open_runtime(*,permit,database,bucket,epoch,source_generation,file_id,reader
         objects=Objects(http,bucket,identity.token)
         store.read(permit.expires)
         yield Coordinator(store,reader,objects,key=key,expected_key_hash=expected_key_hash,
-                          baseline_digest=baseline_digest,approved_meters=meters)
+                          baseline_digest=baseline_digest,approved_meters=meters,telemetry=telemetry)
     finally:
         try:
             if client:client.transport.close()

@@ -7,7 +7,8 @@ from google.protobuf.empty_pb2 import Empty
 from google.cloud.firestore_v1.services.firestore import FirestoreClient
 from google.cloud.firestore_v1.services.firestore.transports.grpc import FirestoreGrpcTransport
 from google.cloud.firestore_v1.types import (Document,Value,Write,Precondition,
-    BeginTransactionRequest,BeginTransactionResponse,RollbackRequest,CommitRequest, CommitResponse, GetDocumentRequest)
+    BeginTransactionRequest,BeginTransactionResponse,RollbackRequest,CommitRequest, CommitResponse, GetDocumentRequest,
+    ListDocumentsRequest,ListDocumentsResponse)
 from google.protobuf.timestamp_pb2 import Timestamp
 from google.api_core import exceptions as exc
 DB='projects/demo-pulse-local/databases/(default)'
@@ -30,7 +31,8 @@ def doc(k,v):
 
 class Loop:
     """Subset: atomic update-time/exists CAS only. Not a Firestore emulator."""
-    def __init__(self,initial):
+    def __init__(self,initial,*,db=None,prefix=None):
+        self.db=db;self.prefix=prefix
         self.lock=Lock(); self.docs={};self.seq=0;self.calls=[];self.fault=None
         self.tx={};self.n=0;self.bound=[];self.set('control',initial)
         self.s=grpc.server(ThreadPoolExecutor(max_workers=8))
@@ -39,6 +41,7 @@ class Loop:
             'BeginTransaction':grpc.unary_unary_rpc_method_handler(self.begin,request_deserializer=BeginTransactionRequest.deserialize,response_serializer=BeginTransactionResponse.serialize),
             'Rollback':grpc.unary_unary_rpc_method_handler(self.rollback,request_deserializer=RollbackRequest.deserialize,response_serializer=Empty.SerializeToString),
             'GetDocument':grpc.unary_unary_rpc_method_handler(self.get,request_deserializer=GetDocumentRequest.deserialize,response_serializer=Document.serialize),
+            'ListDocuments':grpc.unary_unary_rpc_method_handler(self.list_docs,request_deserializer=ListDocumentsRequest.deserialize,response_serializer=ListDocumentsResponse.serialize),
             'Commit':grpc.unary_unary_rpc_method_handler(self.commit,request_deserializer=CommitRequest.deserialize,response_serializer=CommitResponse.serialize)
             }),))
         port=self.s.add_insecure_port('127.0.0.1:0');assert port
@@ -51,8 +54,10 @@ class Loop:
     def close(self):
         for c in self.channels:c.close()
         self.s.stop(0).wait()
+    def _db(self):return DB if self.db is None else self.db
+    def _prefix(self):return PREFIX if self.prefix is None else self.prefix
     def set(self,k,v):
-        self.seq+=1; d=doc(k,v);d.update_time=Timestamp(seconds=self.seq);self.docs[d.name]=d
+        self.seq+=1; d=Document(name=self._prefix()+k,fields={'v': Value(string_value=json.dumps(v,sort_keys=True))});d.update_time=Timestamp(seconds=self.seq);self.docs[d.name]=d
     def begin(self,r,ctx):
         with self.lock:
             self.n+=1; key=str(self.n).encode()
@@ -71,18 +76,24 @@ class Loop:
                 docs,seen=self.tx[r.transaction];seen.add(r.name)
             if r.name not in docs:ctx.abort(grpc.StatusCode.NOT_FOUND,'absent')
             return docs[r.name]
+    def list_docs(self,r,ctx):
+        with self.lock:
+            base=r.parent.rstrip('/')+'/'+r.collection_id+'/'
+            items=[d for k,d in sorted(self.docs.items()) if k.startswith(base) and '/' not in k[len(base):]]
+            return ListDocumentsResponse(documents=items)
     def commit(self,r,ctx):
         with self.lock:
-            self.calls.append(tuple(w.update.name[len(PREFIX):] for w in r.writes))
+            pref=self._prefix()
+            self.calls.append(tuple(w.update.name[len(pref):] for w in r.writes))
             if r.transaction:
                 if r.transaction not in self.tx:ctx.abort(grpc.StatusCode.ABORTED,'unknown')
                 docs,seen=self.tx.pop(r.transaction)
-                self.bound.append({k[len(PREFIX):] for k in seen})
+                self.bound.append({k[len(pref):] for k in seen})
                 if any(docs.get(k) is not self.docs.get(k) for k in seen):
                     ctx.abort(grpc.StatusCode.ABORTED,'stale snapshot')
             fault,self.fault=self.fault,None
             if fault=='before':ctx.abort(grpc.StatusCode.UNAVAILABLE,'injected')
-            if r.database!=DB or not r.writes or len(set(self.calls[-1]))!=len(r.writes):
+            if r.database!=self._db() or not r.writes or len(set(self.calls[-1]))!=len(r.writes):
                 ctx.abort(grpc.StatusCode.INVALID_ARGUMENT,'shape')
             for w in r.writes:
                 old=self.docs.get(w.update.name);p=w.current_document

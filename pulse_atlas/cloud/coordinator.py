@@ -6,11 +6,12 @@ from datetime import datetime,timezone
 from decimal import Decimal
 from math import isfinite
 from types import MappingProxyType
-import hashlib,json,re,secrets
+import hashlib,json,re,secrets,time
 from pulse_atlas.engine import Revision,Reading,MeterHistory,LOCAL,aware,ExportError
 from .contract import begin,evaluate,submit,commit,effective,Outcome,classify,may_call,valid_meta,version
 from .providers import Stop,ApiError,Ambiguous,CACHE_CAP,json_object
 from .store import Ref,hexhash
+from .telemetry import elapsed_ms
 from .validation import verified_revision,ROW_CAP,KNOWN
 UTC=timezone.utc
 def digest(b):return hashlib.sha256(b).hexdigest()
@@ -43,13 +44,15 @@ def decode_revision(raw,expected,meters):
     return Revision(d['raw_digest'],imported,MappingProxyType(out),MappingProxyType(hist))
 
 class Coordinator:
-    def __init__(self,store,reader,objects,*,key,expected_key_hash,baseline_digest,approved_meters):
+    def __init__(self,store,reader,objects,*,key,expected_key_hash,baseline_digest,approved_meters,telemetry=None):
         if (reader.http.clock is not store.clock or objects.http.clock is not store.clock or reader.file!=store.file_id
             or type(key)is not bytes or len(key)!=32 or not hexhash(expected_key_hash) or digest(key)!=expected_key_hash
             or not hexhash(baseline_digest) or not approved_meters or any(not re.fullmatch('[0-9a-f]{24}',m) for m in approved_meters)):
             raise Stop('fixture contract')
         self.store=store;self.reader=reader;self.objects=objects;self.key=key
-        self.baseline=baseline_digest;self.meters=frozenset(approved_meters);self.clock=store.clock
+        self.baseline=baseline_digest;self.meters=frozenset(approved_meters);self.clock=store.clock;self.telemetry=telemetry
+    def _emit(self,op,started,outcome):
+        if self.telemetry is not None:self.telemetry.record(op,duration_ms=elapsed_ms(started),outcome=outcome)
     def read(self,cutoff):return self.store.read(cutoff)[0]
     def change(self,s,cutoff,**kw):
         new=replace(s,serial=s.serial+1,**kw)
@@ -58,11 +61,14 @@ class Coordinator:
     def current(self,s,cutoff):
         if self.read(cutoff)!=s or not effective(s.control,self.clock.now()):raise Stop('authority changed')
     def refresh(self):
+        started=time.monotonic()
         runend=self.clock.permit.expires
         s=self.read(runend);c=begin(s.control,self.clock.now(),secrets.token_hex(16))
-        if c is None:return 'BLOCKED'
+        if c is None:
+            self._emit('refresh_rejected',started,'blocked');return 'BLOCKED'
         retired=s.retired+((s.active.name,) if s.active else ())
-        if len(retired)>8:return 'CLEANUP_REQUIRED'
+        if len(retired)>8:
+            self._emit('refresh_rejected',started,'blocked');return 'CLEANUP_REQUIRED'
         s=self.change(s,c.deadline,control=c,active=None,retired=retired)
         # Begin CHECKING positively confirmed before token or Drive call.
         work=c;renewed=False;payload=None
@@ -100,14 +106,18 @@ class Coordinator:
                     e=replace(e,outcome=Outcome.UNVERIFIED,reason='RENEW_FAILED',complete=self.clock.now());break
                 renewed=True
         admission=submit(c,e,self.clock.now())
-        if admission is None:return 'CHECKING'
+        if admission is None:
+            self._emit('refresh_rejected',started,'error');return 'CHECKING'
         next_c=commit(c,admission,confirmed=True,finished=self.clock.now())
         if e.outcome==Outcome.SUCCESS:next_c=replace(next_c,content_status='PENDING_VALIDATION')
         s=self.change(s,c.deadline,control=next_c)
-        if e.outcome!=Outcome.SUCCESS:return next_c.state
+        if e.outcome!=Outcome.SUCCESS:
+            self._emit('refresh_rejected',started,{'AUTHORIZED':'authorized','DENIED':'denied','UNVERIFIED':'unverified'}.get(next_c.state,'error'))
+            return next_c.state
         self.current(s,next_c.lease)
-        return self.accept(s,payload)
-    def accept(self,s,payload):
+        return self.accept(s,payload,started=started)
+    def accept(self,s,payload,*,started=None):
+        t0=time.monotonic() if started is None else started
         c=s.control;deadline=min(c.lease,self.clock.permit.expires)
         if c.content_status!='PENDING_VALIDATION' or digest(payload)!=c.high_digest:raise Stop('unbound evidence')
         self.current(s,deadline)
@@ -120,11 +130,13 @@ class Coordinator:
             if set(rev.meters)!=self.meters:raise ExportError('incomplete meter inventory')
         except ExportError:
             self.change(s,deadline,control=replace(c,content_status='CONTENT_REJECTED_AUTHORIZED',revision=c.revision+1))
+            self._emit('refresh_rejected',t0,'rejected')
             return 'CONTENT_REJECTED'
         self.current(s,deadline)
         if s.current and rev.digest==s.current.raw_digest:
             ref=replace(s.current,version=c.highest)
             self.change(s,deadline,current=ref,control=replace(c,accepted_version=c.highest,content_status='METADATA_ONLY',revision=c.revision+1))
+            self._emit('refresh_unchanged',t0,'unchanged')
             return 'UNCHANGED_CONTENT'
         if s.active or c.highest<=c.accepted_version or len(s.retired)>=8:raise Stop('candidate unavailable')
         normalized=encode(rev)
@@ -147,6 +159,7 @@ class Coordinator:
                       accepted_digest=ref.digest,revision=c.revision+1,content_status='ACCEPTED')
         s=self.change(s,ref.end,current=registered,previous=s.current,active=None,control=new_c,retired=retired)
         self.current(s,deadline)
+        self._emit('refresh_import' if prior is None else 'refresh_changed',t0,'accepted')
         return 'ACCEPTED'
     def sweep(self,page_token=None):
         """One bounded page, no unrecognized-name deletion, exact generation only.

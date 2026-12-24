@@ -241,3 +241,49 @@ class Browser(unittest.TestCase):
         status,hdrs=asyncio.run(asgi_call('POST','/api/private/day',[*base_json,('content-length','0'*5000+'1')],[b'{}']))
         self.assertEqual(status,400)
         self.assertIn(b'no-store',hdrs[b'cache-control'])
+    def test_sanitized_rss_telemetry_across_lifecycle(self):
+        from pulse_atlas.cloud.telemetry import RssRecorder
+        events=[]
+        rec=RssRecorder(sink=events.append,rss_fn=lambda:51200)
+        self.lab.co.telemetry=rec
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        root=Path(temp.name);(root/'index.html').write_text('synthetic shell');(root/'assets').mkdir();(root/'assets'/'x.js').write_text('0')
+        app=create_app(self.lab.co,self.verifier,origin=URL,web_root=root,telemetry=rec)
+        client=TestClient(app,base_url=URL);self.addCleanup(client.close)
+        # Initial import, cached refresh, day render, pin write, pin conflict, pin delete, unchanged, changed, rejected.
+        self.assertEqual(client.post('/api/private/refresh',headers=self.write).status_code,200)
+        self.assertEqual(client.post('/api/private/refresh',headers=self.write).status_code,200)
+        self.assertEqual(client.post('/api/private/day',headers=self.write,json={'day':'2025-12-31'}).status_code,200)
+        self.assertEqual(client.put('/api/private/pin',headers=self.write,json=self.p).status_code,200)
+        self.assertEqual(client.put('/api/private/pin',headers=self.write,json={**self.p,'operation':'b'*32}).status_code,409)
+        self.assertEqual(client.request('DELETE','/api/private/pin',headers=self.write,json={**self.p,'operation':'c'*32,'expected':1}).status_code,200)
+        self.lab.t+=120;self.lab.m+=120;self.lab.session.expiry=self.lab.t+120;self.lab.session.ver=2
+        self.assertEqual(client.post('/api/private/refresh',headers=self.write).status_code,200)
+        self.lab.t+=120;self.lab.m+=120;self.lab.session.expiry=self.lab.t+120;self.lab.session.ver=3
+        self.lab.session.data=fixture.DATA.replace(b'0.023',b'0.031').replace(b'00:16:00',b'00:18:00')
+        self.assertEqual(client.post('/api/private/refresh',headers=self.write).status_code,200)
+        self.lab.t+=120;self.lab.m+=120;self.lab.session.expiry=self.lab.t+120;self.lab.session.ver=4
+        self.lab.session.data=fixture.DATA.replace(b'0.023',b'-1')
+        self.assertEqual(client.post('/api/private/refresh',headers=self.write).status_code,200)
+        ops=[(e['op'],e['outcome']) for e in events]
+        for expected in (
+            ('refresh_import','accepted'),
+            ('refresh_current','current'),
+            ('day_render','ok'),
+            ('pin_write','ok'),
+            ('pin_write','conflict'),
+            ('pin_delete','ok'),
+            ('refresh_unchanged','unchanged'),
+            ('refresh_changed','accepted'),
+            ('refresh_rejected','rejected'),
+        ):
+            self.assertIn(expected,ops)
+        raw=json.dumps(events)
+        for forbidden in (fixture.FILE,self.meter,'synthetic only',EMAIL,SUB):
+            self.assertNotIn(forbidden,raw)
+        for e in events:
+            self.assertEqual(set(e),{'event','proc','op','outcome','ms','peak_rss_kib'})
+            self.assertEqual(e['proc'],rec.proc_id)
+            self.assertEqual(e['peak_rss_kib'],51200)
+        with self.assertRaises(ValueError):rec.record('unknown_op')
+        with self.assertRaises(ValueError):rec.record('day_render',outcome='secret_note')

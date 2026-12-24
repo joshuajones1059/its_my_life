@@ -99,11 +99,22 @@ least-privilege build service account verified non-root `uid=10001`,
 consolidated plan and sanitized checkpoint.
 
 `run_manifest.py` is a pure validation helper, not an authorization system or
-provisioner. `recovery.py` constructs an exact new locked state from independently
-verified old and copied bytes and reviewed inventory; it never inherits authority.
-Native backup/restore, independent admin identity, actual note/tombstone
-reconciliation, epoch reservation, CAS installation, old URL fencing and
-reopening remain explicitly administered operations.
+provisioner. It supports both standard deployments (`database == service == permit.run`)
+and explicit recovery deployments (`recovery_mode=True`, preserving the logical
+`permit.run` document namespace while binding active `database == service == restore_database`,
+a fresh `epoch != prior_epoch`, `prior_service == permit.run`, verified old-runtime
+fencing, and required recovery ops; matched by `PULSE_DEPLOYMENT_MODE=recovery` in
+`serve.py`). `telemetry.py` emits sanitized stderr JSON peak-RSS records
+(`resource.getrusage(...).ru_maxrss` on Linux, random per-process ID, allowlisted
+operation/outcome labels, elapsed ms — no IDs, tokens, notes, or CSV data) across
+startup, refresh, day rendering, and pin mutations for F08. `recovery.py` constructs
+an exact new locked state from independently verified old and copied bytes and reviewed
+inventory; it never inherits authority. Separate administrator-only modules
+(`admin_harness.py` for F06/F07 sweep and fault drills, and `admin_recovery.py` for
+F10 copy-forward cache/day/tombstone migration, CAS `RECOVERY_LOCKED` installation,
+and explicit reopen) are never mounted on `app.py` or `serve.py`. Native backup/restore,
+independent admin identity, epoch reservation, old URL fencing, and reopening remain
+explicitly administered operations.
 
 ## Observed 2026-12-22 synthetic trial status
 
