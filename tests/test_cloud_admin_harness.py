@@ -742,23 +742,44 @@ class AdminHarness(unittest.TestCase):
                 ctx.store.client.rollback=orig_rb
     def test_build_f07_admin_clients_verifies_admin_principal_and_isolates_loopback(self):
         from unittest import mock
-        # Production builder does not accept insecure base_channel.
+        # Production builder does not accept insecure base_channel or caller principal_verifier override.
         with self.assertRaises(TypeError):
             build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=object(),base_channel=object())
+        with self.assertRaises(TypeError):
+            build_f07_admin_clients(
+                auth=self.auth,clock=self.lab.clock,credentials=object(),
+                principal_verifier=lambda _c:self.auth.admin_harness_email,
+            )
+        with self.assertRaises(TypeError):
+            verify_admin_credentials(
+                self.auth,object(),clock=self.lab.clock,
+                principal_verifier=lambda _c:self.auth.admin_harness_email,
+            )
         # No implicit ADC fallback.
         with self.assertRaises(Stop):
             build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=None)
         fake_channel=grpc.insecure_channel(self.lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
         self.lab.loop.channels.append(fake_channel)
-        # Runtime, reader, or mismatched principals MUST be rejected BEFORE opening a TLS channel.
+        class FakeCreds:
+            def __init__(self,token='tok-admin',sa_email=None,valid=True,on_refresh=None):
+                self.valid=valid;self.token=token;self.service_account_email=sa_email
+                self.refresh_calls=0;self._on_refresh=on_refresh
+            def refresh(self,req):
+                self.refresh_calls+=1
+                if self._on_refresh:self._on_refresh(req)
+                self.valid=True;self.token='tok-refreshed'
+        class FakeResp:
+            def __init__(self,code,payload):
+                self.status_code=code;self._payload=payload
+            def json(self):
+                return self._payload
+        # Runtime, reader, or mismatched principals from tokeninfo MUST be rejected BEFORE opening a TLS channel.
         for bad_email in (self.auth.runtime_email,self.auth.reader_email,'other-admin@example.com',''):
-            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
-                with self.assertRaises(Stop):
-                    build_f07_admin_clients(
-                        auth=self.auth,clock=self.lab.clock,credentials=object(),
-                        principal_verifier=lambda _c,e=bad_email:e,
-                    )
-                self.assertEqual(m_tls.call_count,0)
+            with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',return_value=FakeResp(200,{'email':bad_email,'email_verified':'true'})):
+                with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
+                    with self.assertRaises(Stop):
+                        build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=FakeCreds())
+                    self.assertEqual(m_tls.call_count,0)
         # Isolated loopback helper also rejects runtime/mismatched principals.
         for bad_email in (self.auth.runtime_email,self.auth.reader_email,'other@example.com'):
             with self.assertRaises(Stop):
@@ -766,27 +787,59 @@ class AdminHarness(unittest.TestCase):
                     auth=self.auth,clock=self.lab.clock,base_channel=fake_channel,verified_principal=bad_email,
                 )
         # Default tokeninfo verifier rejects unverified email and mismatched service_account_email before opening channel.
-        class FakeCreds:
-            def __init__(self,token='tok-admin',sa_email=None):
-                self.valid=True;self.token=token;self.service_account_email=sa_email
-            def refresh(self,_req):
-                self.valid=True
-        class FakeResp:
-            def __init__(self,code,payload):
-                self.status_code=code;self._payload=payload
-            def json(self):
-                return self._payload
         with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',return_value=FakeResp(200,{'email':self.auth.admin_harness_email,'email_verified':False})):
-            with self.assertRaises(Stop):
-                verify_admin_credentials(self.auth,FakeCreds())
+            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
+                with self.assertRaises(Stop):
+                    build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=FakeCreds())
+                self.assertEqual(m_tls.call_count,0)
         with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',return_value=FakeResp(200,{'email':self.auth.admin_harness_email,'email_verified':'true'})):
-            with self.assertRaises(Stop):
-                verify_admin_credentials(self.auth,FakeCreds(sa_email=self.auth.runtime_email))
-        # Valid tokeninfo matching auth.admin_harness_email opens TLS channel to firestore.googleapis.com:443.
+            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
+                with self.assertRaises(Stop):
+                    build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=FakeCreds(sa_email=self.auth.runtime_email))
+                self.assertEqual(m_tls.call_count,0)
+        # Expired authorization blocks BEFORE credential refresh, tokeninfo GET, or TLS channel (zero calls).
+        expired_auth=replace(self.auth,expires=int(self.lab.t)+1)
+        exp_creds=FakeCreds(token=None,valid=False)
+        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get') as m_get:
+            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
+                with self.assertRaises(Stop):
+                    build_f07_admin_clients(auth=expired_auth,clock=self.lab.clock,credentials=exp_creds)
+                self.assertEqual(exp_creds.refresh_calls,0)
+                self.assertEqual(m_get.call_count,0)
+                self.assertEqual(m_tls.call_count,0)
+        # Expiry occurring during credential refresh blocks BEFORE tokeninfo GET or TLS channel.
+        short_auth=replace(self.auth,expires=int(self.lab.t)+6)
+        def slow_refresh(_req):
+            self.lab.t+=5;self.lab.m+=5
+        slow_creds=FakeCreds(token=None,valid=False,on_refresh=slow_refresh)
+        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get') as m_get:
+            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
+                with self.assertRaises(Stop):
+                    build_f07_admin_clients(auth=short_auth,clock=self.lab.clock,credentials=slow_creds)
+                self.assertEqual(slow_creds.refresh_calls,1)
+                self.assertEqual(m_get.call_count,0)
+                self.assertEqual(m_tls.call_count,0)
+        # Expiry occurring during tokeninfo GET blocks BEFORE opening TLS channel (no false principal receipt).
+        short_auth2=replace(self.auth,expires=int(self.lab.t)+6)
+        def slow_tokeninfo(*_a,**_kw):
+            self.lab.t+=5;self.lab.m+=5
+            return FakeResp(200,{'email':self.auth.admin_harness_email,'email_verified':'true'})
+        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',side_effect=slow_tokeninfo) as m_get:
+            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
+                with self.assertRaises(Stop):
+                    build_f07_admin_clients(auth=short_auth2,clock=self.lab.clock,credentials=FakeCreds())
+                self.assertEqual(m_get.call_count,1)
+                self.assertEqual(m_tls.call_count,0)
+        # Valid tokeninfo matching auth.admin_harness_email uses bounded timeout and opens TLS channel.
+        bounded_auth=replace(self.auth,expires=int(self.lab.t)+7)
         fake_channel2=grpc.insecure_channel(self.lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
-        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',return_value=FakeResp(200,{'email':self.auth.admin_harness_email,'email_verified':'true'})):
+        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',return_value=FakeResp(200,{'email':self.auth.admin_harness_email,'email_verified':'true'})) as m_get:
             with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel',return_value=fake_channel2) as m_tls:
-                with build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=FakeCreds()) as ctx:
+                with build_f07_admin_clients(auth=bounded_auth,clock=self.lab.clock,credentials=FakeCreds()) as ctx:
+                    self.assertEqual(m_get.call_count,1)
+                    to=m_get.call_args.kwargs['timeout']
+                    self.assertEqual(to[0],to[1])
+                    self.assertLessEqual(to[0],5.0)
                     self.assertEqual(m_tls.call_count,1)
                     args,kwargs=m_tls.call_args
                     self.assertEqual(args[2],'firestore.googleapis.com:443')

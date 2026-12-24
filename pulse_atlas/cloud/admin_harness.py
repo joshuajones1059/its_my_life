@@ -549,16 +549,30 @@ def _rollback_undispatched(store,tx:bytes|None,cutoff:int,*,drain_sleep=time.sle
         drained=float(drain_seconds)
     return rolled_back,drained
 
-def _resolve_tokeninfo_principal(credentials,*,auth_request=None)->str:
-    """Resolve authenticated principal email from Google tokeninfo for live credentials."""
+class _BoundedAuthRequest:
+    """Wrap a google-auth Request so credential refresh cannot run past cutoff and stays timeout-bounded."""
+    def __init__(self,clock,cutoff:int,inner):
+        self._clock=clock
+        self._cutoff=cutoff
+        self._inner=inner
+    def __call__(self,url,method='GET',body=None,headers=None,timeout=None,**kwargs):
+        rem=self._clock.remaining(self._cutoff)
+        bound=rem if timeout is None else min(timeout,rem)
+        return self._inner(url,method=method,body=body,headers=headers,timeout=bound,**kwargs)
+
+def _resolve_tokeninfo_principal(credentials,*,clock,cutoff:int,auth_request=None)->str:
+    """Resolve authenticated principal email from Google tokeninfo for live credentials under deadline."""
+    clock.remaining(cutoff)
     if not getattr(credentials,'valid',False) or not getattr(credentials,'token',None):
         refresh=getattr(credentials,'refresh',None)
         if not callable(refresh):
             raise Stop('admin credentials cannot be refreshed')
-        refresh(auth_request or Request())
+        bounded_req=_BoundedAuthRequest(clock,cutoff,auth_request or Request())
+        refresh(bounded_req)
     token=getattr(credentials,'token',None)
     if not isinstance(token,str) or not token.strip():
         raise Stop('admin credential token unavailable')
+    timeout=clock.remaining(cutoff)
     session=requests.Session()
     session.trust_env=False
     session.mount('https://',requests.adapters.HTTPAdapter(max_retries=0))
@@ -567,7 +581,7 @@ def _resolve_tokeninfo_principal(credentials,*,auth_request=None)->str:
             'https://oauth2.googleapis.com/tokeninfo',
             headers={'Authorization':'Bearer '+token,'Accept-Encoding':'identity'},
             allow_redirects=False,
-            timeout=(5,10),
+            timeout=(timeout,timeout),
         )
         if resp.status_code!=200:
             raise Stop('admin tokeninfo verification failed')
@@ -578,6 +592,7 @@ def _resolve_tokeninfo_principal(credentials,*,auth_request=None)->str:
         raise Stop('admin tokeninfo verification failed') from err
     finally:
         session.close()
+    clock.remaining(cutoff)
     if not isinstance(payload,dict):
         raise Stop('admin tokeninfo payload invalid')
     email=payload.get('email')
@@ -595,18 +610,23 @@ def _disallowed_admin_principals(auth:HarnessAuthorization)->set[str]:
         out.add(auth.build_service_account.lower())
     return out
 
-def verify_admin_credentials(auth:HarnessAuthorization,credentials,*,auth_request=None,principal_verifier=None)->str:
-    """Verify the effective authenticated principal behind admin credentials matches auth.admin_harness_email."""
+def verify_admin_credentials(auth:HarnessAuthorization,credentials,*,clock,auth_request=None)->str:
+    """Verify the effective authenticated principal behind admin credentials matches auth.admin_harness_email
+    under the active permit/authorization deadline. No caller-supplied principal override is accepted."""
     if (not isinstance(auth,HarnessAuthorization)
+        or 'run-admin-harness' not in auth.approved_ops
         or not auth.admin_harness_email
         or auth.admin_harness_email.lower() in _disallowed_admin_principals(auth)):
         raise Stop('invalid harness admin identity')
+    if clock is None or clock.permit.project!=auth.project or clock.permit.run!=auth.run:
+        raise Stop('admin verification clock binding mismatch')
     if credentials is None:
         raise Stop('explicit admin credentials required')
-    if principal_verifier is not None:
-        principal=principal_verifier(credentials)
-    else:
-        principal=_resolve_tokeninfo_principal(credentials,auth_request=auth_request)
+    cutoff=min(clock.permit.expires,auth.expires)
+    with clock.bounded(auth.expires):
+        clock.remaining(cutoff)
+        principal=_resolve_tokeninfo_principal(credentials,clock=clock,cutoff=cutoff,auth_request=auth_request)
+        clock.remaining(cutoff)
     if (not isinstance(principal,str) or not principal.strip()
         or principal.strip().lower()!=auth.admin_harness_email.lower()
         or principal.strip().lower() in _disallowed_admin_principals(auth)):
@@ -672,12 +692,15 @@ def _assemble_f07_context(*,auth:HarnessAuthorization,clock,channel,owns_channel
         raise
 
 def build_f07_admin_clients(*,auth:HarnessAuthorization,clock,credentials,auth_request=None,
-                            principal_verifier=None,sleep_fn=time.sleep)->F07AdminContext:
+                            sleep_fn=time.sleep)->F07AdminContext:
     """Build dedicated live TLS admin Firestore clients after verifying effective admin principal identity."""
-    principal=verify_admin_credentials(auth,credentials,auth_request=auth_request,principal_verifier=principal_verifier)
+    principal=verify_admin_credentials(auth,credentials,clock=clock,auth_request=auth_request)
+    cutoff=min(clock.permit.expires,auth.expires)
+    clock.remaining(cutoff)
+    bounded_req=_BoundedAuthRequest(clock,cutoff,auth_request or Request())
     channel=secure_authorized_channel(
         credentials,
-        auth_request or Request(),
+        bounded_req,
         'firestore.googleapis.com:443',
         options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)],
     )
