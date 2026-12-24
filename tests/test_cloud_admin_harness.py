@@ -6,6 +6,7 @@ from google.cloud.firestore_v1.services.firestore.transports.grpc import Firesto
 import test_cloud_integration as fixture
 from pulse_atlas.cloud.admin_harness import (
     AmbiguousCommitInterceptor,
+    UnresolvedCleanupError,
     verify_harness_scope,
     run_sweep_drill,
     run_lost_upload_ack_drill,
@@ -15,7 +16,7 @@ from pulse_atlas.cloud.admin_harness import (
 )
 from pulse_atlas.cloud.migration import opaque
 from pulse_atlas.cloud.pins import Pins,Mutation
-from pulse_atlas.cloud.providers import Permit,Objects,Stop
+from pulse_atlas.cloud.providers import Permit,Clock,Objects,Stop
 from pulse_atlas.cloud.run_manifest import Scope,CORE
 from pulse_atlas.cloud.store import Firestore,DispatchGuard
 
@@ -59,6 +60,20 @@ class AdminHarness(unittest.TestCase):
             with self.assertRaises(Stop):run_lost_upload_ack_drill(self.lab.co,auth=self.auth)
         finally:
             self.lab.co.objects=orig_obj
+        # Distinct coordinator Clock (co.clock is not co.store.clock) must be rejected with zero writes.
+        orig_clock=self.lab.co.clock
+        objs_before=dict(self.lab.session.objects)
+        calls_before=len(self.lab.loop.calls)
+        self.lab.co.clock=Clock(self.lab.clock.permit,wall=lambda:self.lab.t,mono=lambda:self.lab.m)
+        try:
+            with self.assertRaises(Stop) as ctx1:run_sweep_drill(self.lab.co,auth=self.auth)
+            self.assertEqual(ctx1.exception.args,('harness clock binding mismatch',))
+            with self.assertRaises(Stop) as ctx2:run_lost_upload_ack_drill(self.lab.co,auth=self.auth)
+            self.assertEqual(ctx2.exception.args,('harness clock binding mismatch',))
+        finally:
+            self.lab.co.clock=orig_clock
+        self.assertEqual(self.lab.session.objects,objs_before)
+        self.assertEqual(len(self.lab.loop.calls),calls_before)
     def test_harness_authorization_expiry_mid_refresh_and_mid_sweep_blocks_writes(self):
         # Short 5s harness authorization against 600s underlying permit.
         short_auth=replace(self.auth,expires=fixture.NOW+5)
@@ -93,10 +108,14 @@ class AdminHarness(unittest.TestCase):
             return orig_req2(method,url,**kw)
         lab2.session.request=delay_before_delete
         try:
-            with self.assertRaises(Stop):run_sweep_drill(lab2.co,auth=short_sweep_auth)
+            with self.assertRaises(UnresolvedCleanupError) as ctx_exp:
+                run_sweep_drill(lab2.co,auth=short_sweep_auth)
+            self.assertEqual(ctx_exp.exception.checkpoint['cleanup_status'],'unresolved_expired')
+            self.assertTrue(ctx_exp.exception.checkpoint['ownership_confirmed'])
         finally:
             lab2.session.request=orig_req2
-        # No retired object deleted after harness expiry (all original 3 objects survive).
+        # Zero unauthorized DELETE calls after harness expiry; all original 3 objects survive.
+        self.assertFalse(any(m=='DELETE' for m,_,_ in lab2.session.calls))
         for name,(g,_) in objs_before.items():
             self.assertEqual(lab2.session.objects[name][0],g)
     def test_sweep_drill_preserves_preexisting_collision_and_ownership_mismatch(self):
@@ -111,6 +130,29 @@ class AdminHarness(unittest.TestCase):
         with self.assertRaises(Stop):
             run_sweep_drill(self.lab.co,auth=self.auth)
         self.assertEqual(self.lab.session.objects.get(target),(pre_gen,pre_bytes))
+    def test_sweep_drill_cleans_up_owned_probe_after_malformed_create_response(self):
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        s=self.lab.state()
+        target=f'{s.run}/{s.control.epoch}/{s.seq+100}'
+        orig_req=self.lab.session.request
+        mangled={'done':False}
+        def mangle_create_reply(method,url,**kw):
+            p=kw.get('params') or {}
+            resp=orig_req(method,url,**kw)
+            if method=='POST' and p.get('name')==target and not mangled['done']:
+                mangled['done']=True
+                # Object was already stored in self.lab.session.objects, but reply JSON is malformed.
+                return fixture.Resp(200,b'{malformed-json')
+            return resp
+        self.lab.session.request=mangle_create_reply
+        try:
+            with self.assertRaises(Stop) as ctx:
+                run_sweep_drill(self.lab.co,auth=self.auth)
+            self.assertEqual(ctx.exception.args,('unknown probe create response invalid',))
+        finally:
+            self.lab.session.request=orig_req
+        # Probe ownership was verified via unique payload and cleaned up automatically.
+        self.assertNotIn(target,self.lab.session.objects)
         # Ambiguous create where existing object has different payload -> ownership mismatch -> MUST survive untouched.
         orig_req=self.lab.session.request
         dropped={'done':False}
@@ -128,6 +170,29 @@ class AdminHarness(unittest.TestCase):
         finally:
             self.lab.session.request=orig_req
         self.assertEqual(self.lab.session.objects.get(target),(pre_gen,pre_bytes))
+    def test_sweep_drill_cleans_up_owned_probe_after_malformed_create_response(self):
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        s=self.lab.state()
+        target=f'{s.run}/{s.control.epoch}/{s.seq+100}'
+        orig_req=self.lab.session.request
+        mangled={'done':False}
+        def mangle_create_reply(method,url,**kw):
+            p=kw.get('params') or {}
+            resp=orig_req(method,url,**kw)
+            if method=='POST' and p.get('name')==target and not mangled['done']:
+                mangled['done']=True
+                # Object was already stored in self.lab.session.objects, but reply JSON is malformed.
+                return fixture.Resp(200,b'{malformed-json')
+            return resp
+        self.lab.session.request=mangle_create_reply
+        try:
+            with self.assertRaises(Stop) as ctx:
+                run_sweep_drill(self.lab.co,auth=self.auth)
+            self.assertEqual(ctx.exception.args,('unknown probe create response invalid',))
+        finally:
+            self.lab.session.request=orig_req
+        # Probe ownership was verified via unique payload and cleaned up automatically.
+        self.assertNotIn(target,self.lab.session.objects)
     def test_sweep_drill_reconciles_ambiguous_create_and_ambiguous_cleanup(self):
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         for ver,kwh,minute in ((2,b'0.031',b'18'),(3,b'0.032',b'19')):

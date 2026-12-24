@@ -10,10 +10,10 @@ from dataclasses import dataclass,asdict
 import hashlib,json
 from google.api_core import exceptions as exc
 from google.cloud.firestore_v1.types import Document,Value,Write,Precondition,CommitRequest
-from .contract import effective
+from .contract import Control,effective
 from .coordinator import digest,decode_revision
 from .pins import Pins,canonical
-from .providers import Stop,ApiError,Ambiguous,json_object,segment
+from .providers import Stop,ApiError,Ambiguous,CACHE_CAP,json_object,segment
 from .recovery import RecoveryEvidence,prepare_locked,reopen_locked
 from .run_manifest import validate as validate_scope
 from .store import Firestore,State,TICKET,Cutoff,decode
@@ -77,7 +77,7 @@ def authorize_recovery(scope,now:int)->RecoveryAuthorization:
         approved_ops=scope.approved_ops,
     )
 
-def _bind_restore(auth:RecoveryAuthorization,restore_store:Firestore,*,objects=None,source_db:str|None=None)->None:
+def _bind_restore(auth:RecoveryAuthorization,restore_store:Firestore,*,objects=None,source_db:str|None=None,require_source:bool=False)->None:
     if not isinstance(auth,RecoveryAuthorization):
         raise Stop('recovery authorization required')
     try:
@@ -89,7 +89,10 @@ def _bind_restore(auth:RecoveryAuthorization,restore_store:Firestore,*,objects=N
     expected_dst_name=expected_dst_db+'/documents/pulse_feasibility_runs/'+auth.run
     if expected_dst_db==expected_src_db or restore_store.db!=expected_dst_db or restore_store.name!=expected_dst_name:
         raise Stop('restore database isolation mismatch')
-    if source_db is not None and source_db!=expected_src_db:
+    if require_source:
+        if type(source_db) is not str or source_db!=expected_src_db:
+            raise Stop('source database authorization mismatch')
+    elif source_db is not None and (type(source_db) is not str or source_db!=expected_src_db):
         raise Stop('source database authorization mismatch')
     if (restore_store.clock.permit.project!=auth.project
         or restore_store.clock.permit.run!=auth.run
@@ -204,12 +207,20 @@ def copy_cache_to_new_epoch(objects,*,auth:RecoveryAuthorization,old_bytes:bytes
     expected_obj_path='/storage/v1/b/'+segment(auth.bucket)+'/o'
     if objects.bucket!=auth.bucket or objects.prefix!=auth.run+'/' or objects.path!=expected_obj_path:
         raise Stop('recovery bucket binding mismatch')
+    if type(old_bytes) is not bytes or not 0<len(old_bytes)<=CACHE_CAP:
+        raise Stop('recovery cache size invalid')
     target=f'{auth.run}/{auth.epoch}/1'
     bound_cutoff=min(cutoff,auth.expires)
+    # Pre-dispatch expiry check: if already expired before create, zero write happened.
+    objects.http.clock.remaining(bound_cutoff)
     reconciled=False
     try:
         new_gen=objects.create(target,old_bytes,bound_cutoff)
-    except Ambiguous as err:
+    except ApiError:
+        # Definitive HTTP rejection from GCS (e.g., 412/403): no new object created by this call.
+        raise
+    except (Ambiguous,Stop) as err:
+        # Transport ambiguity OR expiry/parse failure while consuming response: POST may have applied on GCS.
         # No blind upload retry: reconcile exact reserved name via read-only metadata.
         try:
             new_gen,_=objects.metadata(target,bound_cutoff)
@@ -258,15 +269,22 @@ def _commit_guarded(store:Firestore,tx:bytes,writes:list[Write],cutoff:int)->Non
 
 def copy_days_to_new_epoch(restore_store:Firestore,*,auth:RecoveryAuthorization,day_docs,cutoff:int,checkpoint:dict|None=None)->tuple[tuple,bool]:
     """Copy validated day documents (pins + tombstones) into new-epoch keys; reconcile ambiguous commits without blind retry."""
-    _bind_restore(auth,restore_store)
+    base_cp=dict(checkpoint or {'cache_name':None,'cache_generation':None,'cache_status':'unknown','locked_installed':False,'locked_status':'not_started'})
+    non_empty=[src for src in day_docs if isinstance(src,dict) and src.get('pins')]
+    try:
+        _bind_restore(auth,restore_store)
+        expected_digest=inventory_digest(day_docs)
+    except Stop as err:
+        if checkpoint is not None:
+            raise PartialRecoveryError('recovery day copy stage blocked',{
+                **base_cp,'stage':'copy_days','copied_days':0,'total_days':len(non_empty),'day_commit_status':'not_started',
+            }) from err
+        raise
     restore_pins=Pins(restore_store)
     new_epoch=restore_store.epoch
-    expected_digest=inventory_digest(day_docs)
     bound_cutoff=min(cutoff,auth.expires)
-    non_empty=[src for src in day_docs if src['pins']]
     verified=[]
     reconciled=False
-    base_cp=dict(checkpoint or {'cache_name':None,'cache_generation':None,'cache_status':'unknown','locked_installed':False,'locked_status':'not_started'})
     for src in non_empty:
         new_doc={'epoch':new_epoch,'meter':src['meter'],'day':src['day'],'pins':src['pins']}
         name=restore_pins.day_name(src['meter'],src['day'])
@@ -337,17 +355,24 @@ def install_locked_cas(restore_store:Firestore,locked_state:State,*,auth:Recover
     """Install RECOVERY_LOCKED via transactional CAS over cloned old-epoch doc (or create-only),
     reconciling ambiguous replies and distinguishing confirmed_absent vs uncertain outcomes.
     """
-    _bind_restore(auth,restore_store)
-    restore_store.validate(locked_state)
-    if (locked_state.control.state!='RECOVERY_LOCKED'
-        or locked_state.control.lease is not None
-        or locked_state.control.lease_origin is not None):
-        raise Stop('locked state required')
-    raw=json.dumps(asdict(locked_state),sort_keys=True,separators=(',',':'))
-    if len(raw.encode())>65536:
-        raise Stop('control size')
-    bound_cutoff=min(cutoff,auth.expires)
     base_cp=dict(checkpoint or {'cache_name':None,'cache_generation':None,'cache_status':'unknown','copied_days':0})
+    try:
+        _bind_restore(auth,restore_store)
+        restore_store.validate(locked_state)
+        if (locked_state.control.state!='RECOVERY_LOCKED'
+            or locked_state.control.lease is not None
+            or locked_state.control.lease_origin is not None):
+            raise Stop('locked state required')
+        raw=json.dumps(asdict(locked_state),sort_keys=True,separators=(',',':'))
+        if len(raw.encode())>65536:
+            raise Stop('control size')
+    except Stop as err:
+        if checkpoint is not None:
+            raise PartialRecoveryError('recovery lock install stage blocked',{
+                **base_cp,'stage':'install_locked','locked_installed':False,'locked_status':'not_started',
+            }) from err
+        raise
+    bound_cutoff=min(cutoff,auth.expires)
     tx=None
     submitted=False
     ambiguous=False
@@ -414,7 +439,12 @@ def install_locked_cas(restore_store:Firestore,locked_state:State,*,auth:Recover
         raise PartialRecoveryError('recovery lock identity invalid',{
             **base_cp,'stage':'install_locked','locked_installed':False,'locked_status':'uncertain',
         })
-    observed=decode(raw_doc.fields['v'].string_value.encode())
+    try:
+        observed=decode(raw_doc.fields['v'].string_value.encode())
+    except Stop as err:
+        raise PartialRecoveryError('recovery lock readback decode failed',{
+            **base_cp,'stage':'install_locked','locked_installed':False,'locked_status':'uncertain',
+        }) from err
     if not create_only and observed.control.epoch==auth.prior_epoch and raw_doc.update_time==orig_stamp:
         raise PartialRecoveryError('recovery lock confirmed absent',{
             **base_cp,'stage':'install_locked','locked_installed':False,'locked_status':'confirmed_absent',
@@ -448,7 +478,9 @@ def execute_recovery_copy_forward(
     create_only_control:bool=False,
 )->RecoveryResult:
     """Authorized end-to-end admin copy-forward into a distinct restore database, ending in RECOVERY_LOCKED."""
-    _bind_restore(auth,restore_store,objects=objects,source_db=baseline.source_db)
+    if not isinstance(baseline,CapturedBaseline) or not isinstance(baseline.state,State) or not isinstance(baseline.state.control,Control):
+        raise Stop('invalid recovery baseline')
+    _bind_restore(auth,restore_store,objects=objects,source_db=baseline.source_db,require_source=True)
     s=baseline.state
     if (any(v is not True for v in (old_runtime_fenced,epoch_reserved,rollback_reviewed))
         or s.run!=auth.run

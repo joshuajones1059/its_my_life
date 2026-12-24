@@ -1,7 +1,7 @@
 """Separate administrator-operated synthetic fault and sweep harness (F06/F07).
 Never imported by app.py or serve.py. No public routes, fault headers, or debug toggles.
 All mutating drills require a validated HarnessAuthorization bound to exact client
-destinations and constrained by Clock.bounded(auth.expires).
+destinations and a verified shared clock constrained by Clock.bounded(auth.expires).
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -13,6 +13,12 @@ from .contract import effective
 from .pins import Pins,hashtext,anchor
 from .providers import Stop,ApiError,Ambiguous,segment
 from .run_manifest import validate as validate_scope
+
+class UnresolvedCleanupError(Stop):
+    """Raised when drill authorization expires before probe cleanup can be confirmed."""
+    def __init__(self,message:str,checkpoint:dict):
+        super().__init__(message)
+        self.checkpoint=dict(checkpoint)
 
 @dataclass(frozen=True)
 class HarnessAuthorization:
@@ -48,11 +54,13 @@ def verify_harness_scope(scope,now:int)->HarnessAuthorization:
         mode=info['mode'],
     )
 
-def _bind_auth(auth:HarnessAuthorization,*,store,objects=None,reader=None)->None:
+def _bind_auth(auth:HarnessAuthorization,*,store,objects=None,reader=None,clock=None)->None:
     if (not isinstance(auth,HarnessAuthorization)
         or 'run-admin-harness' not in auth.approved_ops
         or not auth.admin_harness_email):
         raise Stop('harness authorization required')
+    if clock is not None and clock is not store.clock:
+        raise Stop('harness clock binding mismatch')
     try:
         store.clock.remaining(auth.expires)
     except Stop:
@@ -85,14 +93,17 @@ def _bind_auth(auth:HarnessAuthorization,*,store,objects=None,reader=None)->None
 def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,page_token:str|None=None)->dict:
     """Verify bounded sweep protects current/previous/unknown objects and removes retired objects.
     Never deletes pre-existing objects on definitive rejection (e.g. HTTP 412) or ownership mismatch.
+    Handles malformed/invalid upload responses as potentially applied creates with ownership readback,
+    and reports UnresolvedCleanupError without further unauthorized writes if authorization expires.
     """
-    _bind_auth(auth,store=co.store,objects=co.objects,reader=co.reader)
+    _bind_auth(auth,store=co.store,objects=co.objects,reader=co.reader,clock=co.clock)
     if type(unknown_seq_offset) is not int or unknown_seq_offset<2:
         raise Stop('invalid unknown sequence offset')
-    with co.clock.bounded(auth.expires):
-        end=min(co.clock.permit.expires,auth.expires)
+    clock=co.store.clock
+    with clock.bounded(auth.expires):
+        end=min(clock.permit.expires,auth.expires)
         s=co.read(end)
-        if not effective(s.control,co.clock.now()) or s.current is None:
+        if not effective(s.control,clock.now()) or s.current is None:
             raise Stop('sweep drill requires authorized snapshot')
         end=min(end,s.control.lease)
         unknown_name=f'{s.run}/{s.control.epoch}/{s.seq+unknown_seq_offset}'
@@ -105,6 +116,8 @@ def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,pa
         retired_before=tuple(s.retired)
         protected=[r for r in (s.current,s.previous) if r is not None]
         try:
+            # Verify budget before dispatching create so pre-dispatch expiry never implies an applied create.
+            clock.remaining(end)
             try:
                 owned_gen=co.objects.create(unknown_name,probe_payload,end)
             except ApiError as err:
@@ -112,15 +125,26 @@ def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,pa
                 if err.status==412:
                     raise Stop('unknown probe slot already occupied') from err
                 raise
-            except Ambiguous:
+            except (Ambiguous,Stop) as err:
+                # Transport ambiguity OR malformed/invalid/expired upload response: upload may have applied on GCS.
                 ambiguous_create=True
-                # No blind upload retry: reconcile exact reserved name AND verify unique payload ownership.
-                cand_gen,_=co.objects.metadata(unknown_name,end)
+                try:
+                    cand_gen,_=co.objects.metadata(unknown_name,end)
+                except ApiError as meta_err:
+                    if meta_err.status==404 and meta_err.structured and meta_err.reasons==('notFound',):
+                        ambiguous_create=False
+                        raise err
+                    raise
                 found_bytes=co.objects.read(unknown_name,cand_gen,end)
                 if found_bytes!=probe_payload or hashlib.sha256(found_bytes).hexdigest()!=probe_sha:
+                    ambiguous_create=False
                     raise Stop('unknown probe ownership mismatch')
                 owned_gen=cand_gen
-                reconciled_unknown_create=True
+                if isinstance(err,Ambiguous):
+                    reconciled_unknown_create=True
+                else:
+                    # Proven-owned probe created despite malformed response: abort drill; finally cleans up owned_gen.
+                    raise Stop('unknown probe create response invalid') from err
             first=co.sweep(page_token)
             second=co.sweep(page_token)
             after=co.read(end)
@@ -142,33 +166,72 @@ def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,pa
             if first['unknown']<1 or second['removed']!=0:
                 raise Stop('sweep invariants not met')
         finally:
-            cleanup_end=min(co.clock.permit.expires,auth.expires)
-            # Only attempt ownership discovery in finally if creation was ambiguous and ownership not yet resolved.
-            if owned_gen is None and ambiguous_create:
+            cleanup_end=min(clock.permit.expires,auth.expires)
+            needs_cleanup=(owned_gen is not None) or ambiguous_create
+            if needs_cleanup:
                 try:
-                    cand_gen,_=co.objects.metadata(unknown_name,cleanup_end)
-                except ApiError as err:
-                    if err.status==404 and err.structured and err.reasons==('notFound',):
-                        cand_gen=None
+                    clock.remaining(cleanup_end)
+                except Stop as exp_err:
+                    raise UnresolvedCleanupError('authorization expired before sweep probe cleanup',{
+                        'object_name':unknown_name,
+                        'owned_generation':owned_gen,
+                        'ownership_confirmed':owned_gen is not None,
+                        'cleanup_status':'unresolved_expired',
+                    }) from exp_err
+                if owned_gen is None and ambiguous_create:
+                    try:
+                        cand_gen,_=co.objects.metadata(unknown_name,cleanup_end)
+                    except ApiError as err:
+                        if err.status==404 and err.structured and err.reasons==('notFound',):
+                            cand_gen=None
+                        else:
+                            raise
+                    except Stop as err:
+                        raise UnresolvedCleanupError('sweep probe ownership unresolved during cleanup',{
+                            'object_name':unknown_name,
+                            'owned_generation':None,
+                            'ownership_confirmed':False,
+                            'cleanup_status':'unresolved_expired',
+                        }) from err
+                    if cand_gen is not None:
+                        try:
+                            found_bytes=co.objects.read(unknown_name,cand_gen,cleanup_end)
+                        except Stop as err:
+                            raise UnresolvedCleanupError('sweep probe readback failed during cleanup',{
+                                'object_name':unknown_name,
+                                'owned_generation':None,
+                                'ownership_confirmed':False,
+                                'cleanup_status':'unresolved_expired',
+                            }) from err
+                        if found_bytes==probe_payload and hashlib.sha256(found_bytes).hexdigest()==probe_sha:
+                            owned_gen=cand_gen
+                if owned_gen is not None:
+                    try:
+                        co.objects.delete(unknown_name,owned_gen,cleanup_end)
+                    except ApiError as err:
+                        if err.status not in (404,412):raise
+                    except Ambiguous:
+                        reconciled_unknown_cleanup=True
+                    except Stop as err:
+                        raise UnresolvedCleanupError('sweep probe delete failed during cleanup',{
+                            'object_name':unknown_name,
+                            'owned_generation':owned_gen,
+                            'ownership_confirmed':True,
+                            'cleanup_status':'unresolved_expired',
+                        }) from err
+                    try:
+                        co.objects.metadata(unknown_name,cleanup_end)
+                    except ApiError as err:
+                        if err.status!=404 or not err.structured or err.reasons!=('notFound',):raise
+                    except Stop as err:
+                        raise UnresolvedCleanupError('sweep probe cleanup verification expired',{
+                            'object_name':unknown_name,
+                            'owned_generation':owned_gen,
+                            'ownership_confirmed':True,
+                            'cleanup_status':'unresolved_expired',
+                        }) from err
                     else:
-                        raise
-                if cand_gen is not None:
-                    found_bytes=co.objects.read(unknown_name,cand_gen,cleanup_end)
-                    if found_bytes==probe_payload and hashlib.sha256(found_bytes).hexdigest()==probe_sha:
-                        owned_gen=cand_gen
-            if owned_gen is not None:
-                try:
-                    co.objects.delete(unknown_name,owned_gen,cleanup_end)
-                except ApiError as err:
-                    if err.status not in (404,412):raise
-                except Ambiguous:
-                    reconciled_unknown_cleanup=True
-                try:
-                    co.objects.metadata(unknown_name,cleanup_end)
-                except ApiError as err:
-                    if err.status!=404 or not err.structured or err.reasons!=('notFound',):raise
-                else:
-                    raise Stop('injected unknown object cleanup failed')
+                        raise Stop('injected unknown object cleanup failed')
     return {
         'removed':first['removed'],
         'second_removed':second['removed'],
@@ -182,7 +245,7 @@ def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,pa
 
 def run_lost_upload_ack_drill(co,*,auth:HarnessAuthorization)->dict:
     """Let one real create-only GCS upload succeed, discard its reply, and verify single-upload reconciliation."""
-    _bind_auth(auth,store=co.store,objects=co.objects,reader=co.reader)
+    _bind_auth(auth,store=co.store,objects=co.objects,reader=co.reader,clock=co.clock)
     session=co.objects.http.session
     orig=session.request
     posts={'count':0,'dropped':False}
@@ -199,13 +262,14 @@ def run_lost_upload_ack_drill(co,*,auth:HarnessAuthorization)->dict:
             except Exception:pass
             raise requests.ConnectionError('simulated lost upload ack')
         return resp
-    with co.clock.bounded(auth.expires):
+    clock=co.store.clock
+    with clock.bounded(auth.expires):
         session.request=wrapped
         try:
             result=co.refresh()
         finally:
             session.request=orig
-        end=min(co.clock.permit.expires,auth.expires)
+        end=min(clock.permit.expires,auth.expires)
         s=co.read(end)
         if result!='ACCEPTED' or posts['count']!=1 or not posts['dropped'] or s.current is None:
             raise Stop('lost upload ack reconciliation failed')

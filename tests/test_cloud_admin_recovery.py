@@ -132,13 +132,15 @@ class AdminRecovery(unittest.TestCase):
         mod_day=json.loads(json.dumps(baseline.day_docs[0]))
         mod_day['pins']['2026-01-01T00:00:00+00:00']['value']['text']='tampered'
         modified=replace(baseline,day_docs=(mod_day,baseline.day_docs[1]))
-        # 3. Unrelated source_db (distinct from restore_db AND distinct from authorized source_db) -> MUST fail with zero writes.
+        # 3. Unrelated, None, or empty source_db -> MUST fail unconditionally with zero writes.
         wrong_src_db=replace(baseline,source_db=f'projects/{fixture.PROJECT}/databases/pulse-feas-'+'5'*16)
+        none_src_db=replace(baseline,source_db=None)
+        empty_src_db=replace(baseline,source_db='')
         # 4. Baseline state run/file/generation/epoch mismatch -> MUST fail with zero writes.
         wrong_file=replace(baseline,state=replace(baseline.state,control=replace(baseline.state.control,file_id='other-file-id')))
         wrong_gen=replace(baseline,state=replace(baseline.state,control=replace(baseline.state.control,generation='8'*32)))
         wrong_epoch=replace(baseline,state=replace(baseline.state,control=replace(baseline.state.control,epoch='7'*32)))
-        for bad_baseline in (truncated,modified,wrong_src_db,wrong_file,wrong_gen,wrong_epoch):
+        for bad_baseline in (truncated,modified,wrong_src_db,none_src_db,empty_src_db,wrong_file,wrong_gen,wrong_epoch):
             with self.assertRaises(Stop):
                 execute_recovery_copy_forward(
                     auth=self.auth,baseline=bad_baseline,restore_store=restore_store,objects=self.lab.objects,
@@ -322,3 +324,68 @@ class AdminRecovery(unittest.TestCase):
         self.assertEqual(cp4['copied_days'],2)
         self.assertFalse(cp4['locked_installed'])
         self.assertEqual(cp4['locked_status'],'uncertain')
+        # 6. Expiry while consuming a successfully applied cache upload response -> PartialRecoveryError with uncertain cache checkpoint.
+        clone5,restore5=self._clone_restore_loop()
+        e5='b'*32
+        short_auth5=replace(self.auth,epoch=e5,expires=self.lab.t+5)
+        restore5=Firestore(restore5.client,self.lab.clock,RESTORE_DB,fixture.FILE,e5,fixture.GEN)
+        orig_req5=self.lab.session.request
+        def expire_during_upload_reply(method,url,**kw):
+            p=kw.get('params') or {}
+            resp=orig_req5(method,url,**kw)
+            if method=='POST' and p.get('name')==f'{fixture.RUN}/{e5}/1':
+                # Upload applied on GCS, then clock expires before body read finishes.
+                self.lab.t+=6;self.lab.m+=6
+            return resp
+        self.lab.session.request=expire_during_upload_reply
+        try:
+            with self.assertRaises(PartialRecoveryError) as ctx5:
+                execute_recovery_copy_forward(
+                    auth=short_auth5,baseline=baseline,restore_store=restore5,objects=self.lab.objects,
+                    key_digest=digest(fixture.KEY),expected_key_digest=digest(fixture.KEY),
+                    expected_note_inventory_digest=owner_note_digest,meters=self.lab.co.meters,
+                    old_runtime_fenced=True,epoch_reserved=True,rollback_reviewed=True,cutoff=self.lab.t+600,
+                )
+        finally:
+            self.lab.session.request=orig_req5
+        cp5=ctx5.exception.checkpoint
+        self.assertEqual(cp5['stage'],'copy_cache')
+        self.assertEqual(cp5['cache_name'],f'{fixture.RUN}/{e5}/1')
+        self.assertEqual(cp5['cache_status'],'uncertain')
+        self.assertFalse(cp5['locked_installed'])
+        # 7. Expiry right after verified cache readback, before day-copy authorization -> PartialRecoveryError preserving confirmed cache checkpoint.
+        clone6,restore6=self._clone_restore_loop()
+        e6='7'*32
+        short_auth6=replace(self.auth,epoch=e6,expires=self.lab.t+5)
+        restore6=Firestore(restore6.client,self.lab.clock,RESTORE_DB,fixture.FILE,e6,fixture.GEN)
+        orig_req6=self.lab.session.request
+        class ExpiringAfterReadResp:
+            def __init__(self,inner,on_exit):self.inner=inner;self.on_exit=on_exit;self.status_code=inner.status_code;self.headers=inner.headers
+            def __enter__(self):return self
+            def __exit__(self,*args):self.on_exit()
+            def iter_content(self,chunk_size):return self.inner.iter_content(chunk_size)
+        def expire_after_cache_readback(method,url,**kw):
+            p=kw.get('params') or {}
+            resp=orig_req6(method,url,**kw)
+            if method=='GET' and p.get('alt')=='media' and e6 in url:
+                def bump():self.lab.t+=6;self.lab.m+=6
+                return ExpiringAfterReadResp(resp,bump)
+            return resp
+        self.lab.session.request=expire_after_cache_readback
+        try:
+            with self.assertRaises(PartialRecoveryError) as ctx6:
+                execute_recovery_copy_forward(
+                    auth=short_auth6,baseline=baseline,restore_store=restore6,objects=self.lab.objects,
+                    key_digest=digest(fixture.KEY),expected_key_digest=digest(fixture.KEY),
+                    expected_note_inventory_digest=owner_note_digest,meters=self.lab.co.meters,
+                    old_runtime_fenced=True,epoch_reserved=True,rollback_reviewed=True,cutoff=self.lab.t+600,
+                )
+        finally:
+            self.lab.session.request=orig_req6
+        cp6=ctx6.exception.checkpoint
+        self.assertEqual(cp6['stage'],'copy_days')
+        self.assertEqual(cp6['cache_name'],f'{fixture.RUN}/{e6}/1')
+        self.assertEqual(cp6['cache_status'],'confirmed')
+        self.assertEqual(cp6['copied_days'],0)
+        self.assertEqual(cp6['day_commit_status'],'not_started')
+        self.assertFalse(cp6['locked_installed'])
