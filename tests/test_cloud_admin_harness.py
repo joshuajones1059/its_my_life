@@ -1,18 +1,23 @@
 """Offline verification of the separate administrator F06/F07 fault and sweep harness."""
 from dataclasses import replace
 import json,unittest,grpc,requests
+from google.api_core import exceptions as api_exc
 from google.cloud.firestore_v1.services.firestore import FirestoreClient
 from google.cloud.firestore_v1.services.firestore.transports.grpc import FirestoreGrpcTransport
 import test_cloud_integration as fixture
 from pulse_atlas.cloud.admin_harness import (
     AmbiguousCommitInterceptor,
+    CommitDelayInterceptor,
+    DownstreamCommitObserver,
     UnresolvedCleanupError,
+    build_f07_admin_clients,
     verify_harness_scope,
     run_sweep_drill,
     run_lost_upload_ack_drill,
     run_ambiguous_commit_drill,
     run_dispatch_cutoff_drill,
     run_authority_change_drill,
+    run_f07_drill_sequence,
 )
 from pulse_atlas.cloud.migration import opaque
 from pulse_atlas.cloud.pins import Pins,Mutation
@@ -568,30 +573,139 @@ class AdminHarness(unittest.TestCase):
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         s=self.lab.state()
         lab=self.lab
-        class Delay(grpc.UnaryUnaryClientInterceptor):
-            def intercept_unary_unary(self,continuation,details,request):
-                if details.method.endswith('/Commit'):
-                    lab.t+=10.5;lab.m+=10.5
-                return continuation(details,request)
+        def adv(sec):
+            lab.t+=sec;lab.m+=sec
         channel=grpc.insecure_channel(lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
         lab.loop.channels.append(channel)
-        client=FirestoreClient(transport=FirestoreGrpcTransport(channel=grpc.intercept_channel(channel,Delay(),DispatchGuard())))
-        store=Firestore(client,lab.clock,fixture.RUN,fixture.FILE,fixture.EPOCH,fixture.GEN)
-        pins=Pins(store)
-        m=Mutation(self.meter,'2026-01-01T00:00:00+00:00','Cooking','synthetic',0,'a'*32,fixture.EPOCH,False)
-        res=run_dispatch_cutoff_drill(store,pins,auth=self.auth,state=s,mutation=m,cutoff=lab.t+12,eligible=True)
-        self.assertTrue(res['blocked'])
-        self.assertEqual(res['reason'],'pin dispatch cutoff')
-        self.assertTrue(res['receipt_absent'])
-        self.assertTrue(res['day_unchanged'])
-        self.assertTrue(res['state_unchanged'])
-        bad_epoch=replace(m,operation='c'*32,epoch='9'*32)
+        with build_f07_admin_clients(auth=self.auth,clock=lab.clock,base_channel=channel,sleep_fn=adv) as ctx:
+            m=Mutation(self.meter,'2026-01-01T00:00:00+00:00','Cooking','synthetic',0,'a'*32,fixture.EPOCH,False)
+            res=run_dispatch_cutoff_drill(
+                ctx.store,ctx.pins,auth=self.auth,state=s,mutation=m,cutoff=int(lab.t)+8,
+                delay_interceptor=ctx.delay_interceptor,downstream_observer=ctx.downstream_observer,eligible=True,
+            )
+            self.assertTrue(res['blocked'])
+            self.assertEqual(res['reason'],'pin dispatch cutoff')
+            self.assertEqual(res['delay_fired'],1)
+            self.assertEqual(res['downstream_commits'],0)
+            self.assertTrue(res['rolled_back'])
+            self.assertEqual(res['drained_seconds'],0.0)
+            self.assertTrue(res['receipt_absent'])
+            self.assertTrue(res['day_unchanged'])
+            self.assertTrue(res['state_unchanged'])
+            self.assertEqual(lab.loop.tx,{})
+            bad_epoch=replace(m,operation='c'*32,epoch='9'*32)
+            with self.assertRaises(Stop):
+                run_dispatch_cutoff_drill(
+                    ctx.store,ctx.pins,auth=self.auth,state=s,mutation=bad_epoch,cutoff=int(lab.t)+8,
+                    delay_interceptor=ctx.delay_interceptor,downstream_observer=ctx.downstream_observer,eligible=True,
+                )
+            # Unwired interceptors on an ordinary store client MUST fail before calling pins.mutate (zero commits).
+            unwired_delay=CommitDelayInterceptor(sleep_fn=adv)
+            unwired_obs=DownstreamCommitObserver()
+            commits_before=len(lab.loop.calls)
+            with self.assertRaises(Stop):
+                run_dispatch_cutoff_drill(
+                    self.lab.store,Pins(self.lab.store),auth=self.auth,state=s,mutation=replace(m,operation='d'*32),
+                    cutoff=int(lab.t)+8,delay_interceptor=unwired_delay,downstream_observer=unwired_obs,eligible=True,
+                )
+            self.assertEqual(len(lab.loop.calls),commits_before)
+        # Broken/no-op sleep fails closed BEFORE forwarding to DispatchGuard / wire (zero downstream commits, tx rolled back).
+        channel2=grpc.insecure_channel(lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
+        lab.loop.channels.append(channel2)
+        with build_f07_admin_clients(auth=self.auth,clock=lab.clock,base_channel=channel2,sleep_fn=lambda _s:None) as bad_ctx:
+            commits_before=len(lab.loop.calls)
+            with self.assertRaises(Stop):
+                run_dispatch_cutoff_drill(
+                    bad_ctx.store,bad_ctx.pins,auth=self.auth,state=s,mutation=replace(m,operation='f'*32),
+                    cutoff=int(lab.t)+8,delay_interceptor=bad_ctx.delay_interceptor,
+                    downstream_observer=bad_ctx.downstream_observer,eligible=True,
+                )
+            self.assertEqual(bad_ctx.downstream_observer.downstream_commits,0)
+            self.assertEqual(len(lab.loop.calls),commits_before)
+            self.assertEqual(lab.loop.tx,{})
+    def test_f07_live_runner_rehearsal_sequence_rollback_and_drain_fallback(self):
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        lab=self.lab
+        def adv(sec):
+            lab.t+=sec;lab.m+=sec
+        drains=[]
+        channel=grpc.insecure_channel(lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
+        lab.loop.channels.append(channel)
+        with build_f07_admin_clients(auth=self.auth,clock=lab.clock,base_channel=channel,sleep_fn=adv) as ctx:
+            report=run_f07_drill_sequence(
+                ctx,auth=self.auth,meter=self.meter,anchor_utc='2026-01-01T00:00:00+00:00',
+                drain_sleep=lambda s:drains.append(s),
+            )
+            self.assertEqual(report['authority_change']['reason'],'authority changed')
+            self.assertEqual(report['ambiguous_after']['downstream_commits'],1)
+            self.assertTrue(report['ambiguous_after']['state_matches_new'])
+            self.assertEqual(report['ambiguous_before']['downstream_commits'],0)
+            self.assertTrue(report['ambiguous_before']['rolled_back'])
+            self.assertEqual(report['ambiguous_before']['drained_seconds'],0.0)
+            self.assertTrue(report['ambiguous_before']['state_matches_old'])
+            self.assertEqual(report['dispatch_cutoff']['reason'],'pin dispatch cutoff')
+            self.assertEqual(report['dispatch_cutoff']['delay_fired'],1)
+            self.assertEqual(report['dispatch_cutoff']['downstream_commits'],0)
+            self.assertTrue(report['dispatch_cutoff']['rolled_back'])
+            self.assertEqual(report['dispatch_cutoff']['drained_seconds'],0.0)
+            self.assertEqual(drains,[])
+            self.assertEqual(lab.loop.tx,{})
+            # Verify fallback 65s drain when explicit Rollback fails (no blind write retry).
+            orig_rb=ctx.store.client.rollback
+            def fail_rb(**_kw):
+                raise api_exc.ServiceUnavailable('simulated rollback failure')
+            ctx.store.client.rollback=fail_rb
+            try:
+                s_now=ctx.store.read(fixture.NOW+600)[0]
+                s_next=replace(s_now,serial=s_now.serial+1)
+                before_res=run_ambiguous_commit_drill(
+                    ctx.store,auth=self.auth,old_state=s_now,new_state=s_next,cutoff=fixture.NOW+600,
+                    interceptor=ctx.ambiguous_interceptor,mode='before',
+                    downstream_observer=ctx.downstream_observer,
+                    drain_sleep=lambda s:drains.append(s),drain_seconds=65.0,
+                )
+                self.assertFalse(before_res['rolled_back'])
+                self.assertEqual(before_res['drained_seconds'],65.0)
+                self.assertEqual(before_res['downstream_commits'],0)
+                self.assertEqual(drains,[65.0])
+            finally:
+                ctx.store.client.rollback=orig_rb
+            # Refuse sequence when remaining lease is below minimum (<120s).
+            lab.t+=200;lab.m+=200
+            with self.assertRaises(Stop):
+                run_f07_drill_sequence(ctx,auth=self.auth,meter=self.meter,anchor_utc='2026-01-01T00:00:00+00:00')
+    def test_build_f07_admin_clients_requires_explicit_tls_credentials_and_clean_sweep_inventory(self):
+        from unittest import mock
+        # No implicit ADC fallback when base_channel is omitted.
         with self.assertRaises(Stop):
-            run_dispatch_cutoff_drill(self.lab.store,Pins(self.lab.store),auth=self.auth,state=s,mutation=bad_epoch,cutoff=lab.t+12,eligible=True)
-        no_delay_m=replace(m,operation='d'*32)
-        self.lab.loop.fault='before'
+            build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=None)
+        fake_channel=grpc.insecure_channel(self.lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
+        with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel',return_value=fake_channel) as m_tls:
+            with build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=object()) as ctx:
+                self.assertEqual(m_tls.call_count,1)
+                args,kwargs=m_tls.call_args
+                self.assertEqual(args[2],'firestore.googleapis.com:443')
+                self.assertEqual(kwargs['options'],[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
+                self.assertIs(ctx.delay_interceptor.attached_channel,ctx.store.client.transport.grpc_channel)
+                self.assertIs(ctx.ambiguous_interceptor.attached_channel,ctx.store.client.transport.grpc_channel)
+                self.assertIs(ctx.downstream_observer.attached_channel,ctx.store.client.transport.grpc_channel)
+        # Strict pre/post clean-inventory check in run_sweep_drill.
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        for ver,kwh,minute in ((2,b'0.031',b'18'),(3,b'0.032',b'19')):
+            self.lab.session.ver=ver
+            self.lab.session.data=fixture.DATA.replace(b'0.023',kwh).replace(b'00:16:00',b'00:'+minute+b':00')
+            self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        s=self.lab.state()
+        stray=f'{s.run}/{s.control.epoch}/{s.seq+50}'
+        self.lab.session.objects[stray]=(99,b'{"stray":true}')
         with self.assertRaises(Stop):
-            run_dispatch_cutoff_drill(self.lab.store,Pins(self.lab.store),auth=self.auth,state=s,mutation=no_delay_m,cutoff=lab.t+12,eligible=True)
+            run_sweep_drill(self.lab.co,auth=self.auth,require_clean_inventory=True)
+        del self.lab.session.objects[stray]
+        res=run_sweep_drill(self.lab.co,auth=self.auth,require_clean_inventory=True)
+        self.assertTrue(res['final_inventory_verified'])
+        self.assertEqual(res['removed'],1)
+        self.assertEqual(res['second_removed'],0)
+        self.assertEqual(len(self.lab.session.objects),2)
     def test_authority_change_drill_verifies_specific_reason_and_rejects_false_positives(self):
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         s0=self.lab.state()
