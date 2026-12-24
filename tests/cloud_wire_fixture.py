@@ -7,7 +7,8 @@ from google.protobuf.empty_pb2 import Empty
 from google.cloud.firestore_v1.services.firestore import FirestoreClient
 from google.cloud.firestore_v1.services.firestore.transports.grpc import FirestoreGrpcTransport
 from google.cloud.firestore_v1.types import (Document,Value,Write,Precondition,
-    BeginTransactionRequest,BeginTransactionResponse,RollbackRequest,CommitRequest, CommitResponse, GetDocumentRequest)
+    BeginTransactionRequest,BeginTransactionResponse,RollbackRequest,CommitRequest, CommitResponse, GetDocumentRequest,
+    ListDocumentsRequest,ListDocumentsResponse)
 from google.protobuf.timestamp_pb2 import Timestamp
 from google.api_core import exceptions as exc
 DB='projects/demo-pulse-local/databases/(default)'
@@ -40,6 +41,7 @@ class Loop:
             'BeginTransaction':grpc.unary_unary_rpc_method_handler(self.begin,request_deserializer=BeginTransactionRequest.deserialize,response_serializer=BeginTransactionResponse.serialize),
             'Rollback':grpc.unary_unary_rpc_method_handler(self.rollback,request_deserializer=RollbackRequest.deserialize,response_serializer=Empty.SerializeToString),
             'GetDocument':grpc.unary_unary_rpc_method_handler(self.get,request_deserializer=GetDocumentRequest.deserialize,response_serializer=Document.serialize),
+            'ListDocuments':grpc.unary_unary_rpc_method_handler(self.list_docs,request_deserializer=ListDocumentsRequest.deserialize,response_serializer=ListDocumentsResponse.serialize),
             'Commit':grpc.unary_unary_rpc_method_handler(self.commit,request_deserializer=CommitRequest.deserialize,response_serializer=CommitResponse.serialize)
             }),))
         port=self.s.add_insecure_port('127.0.0.1:0');assert port
@@ -74,6 +76,11 @@ class Loop:
                 docs,seen=self.tx[r.transaction];seen.add(r.name)
             if r.name not in docs:ctx.abort(grpc.StatusCode.NOT_FOUND,'absent')
             return docs[r.name]
+    def list_docs(self,r,ctx):
+        with self.lock:
+            base=r.parent.rstrip('/')+'/'+r.collection_id+'/'
+            items=[d for k,d in sorted(self.docs.items()) if k.startswith(base) and '/' not in k[len(base):]]
+            return ListDocumentsResponse(documents=items)
     def commit(self,r,ctx):
         with self.lock:
             pref=self._prefix()

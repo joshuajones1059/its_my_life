@@ -23,32 +23,51 @@ class AdminHarness(unittest.TestCase):
     def setUp(self):
         self.lab=fixture.Integration();self.lab.setUp();self.addCleanup(self.lab.doCleanups)
         self.meter=opaque(fixture.KEY,'fixture-a','fixture-b')
-    def test_verify_harness_scope(self):
         now=fixture.NOW;p=fixture.PROJECT;r=fixture.RUN
-        base=Scope(Permit(p,r,now+600),'123456789012','us-east1',r,'pulse-feas-'+'b'*16,r,p+'-'+'1'*16,
-                   'fixture-runtime@'+p+'.iam.gserviceaccount.com','fixture-reader@'+p+'.iam.gserviceaccount.com',
-                   fixture.FILE,r,'c'*40,'sha256:'+'d'*64,r,'e'*64,'f'*64,fixture.EPOCH,fixture.GEN,now+1200,
-                   'approval',CORE,'0.10','0.50',now,False,False,True,True,True)
-        with self.assertRaises(Stop):verify_harness_scope(base,now)
-        approved=replace(base,approved_ops=CORE|{'run-admin-harness'},admin_harness_email='admin@example.invalid')
-        self.assertEqual(verify_harness_scope(approved,now)['mode'],'standard')
-    def test_sweep_drill_protects_current_previous_and_unknown_and_removes_retired(self):
+        self.base_scope=Scope(
+            Permit(p,r,now+600),'123456789012','us-east1',r,'pulse-feas-'+'b'*16,r,p+'-'+'1'*16,
+            'fixture-runtime@'+p+'.iam.gserviceaccount.com','fixture-reader@'+p+'.iam.gserviceaccount.com',
+            fixture.FILE,r,'c'*40,'sha256:'+'d'*64,r,'e'*64,'f'*64,fixture.EPOCH,fixture.GEN,now+1200,
+            'approval',CORE|{'run-admin-harness'},'0.10','0.50',now,False,False,True,True,True,
+            admin_harness_email='admin@example.invalid',
+        )
+        # Align mock bucket name with validated Scope bucket.
+        self.lab.objects.bucket=self.base_scope.bucket
+        self.auth=verify_harness_scope(self.base_scope,now)
+    def test_verify_harness_scope_and_binding_enforcement(self):
+        with self.assertRaises(Stop):
+            verify_harness_scope(replace(self.base_scope,approved_ops=CORE),fixture.NOW)
+        self.assertEqual(self.auth.mode,'standard')
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        # Mismatched database/bucket/epoch or expired auth must block mutating drills.
+        for bad_auth in (
+            replace(self.auth,bucket='other-bucket-name'),
+            replace(self.auth,database='pulse-feas-'+'9'*16),
+            replace(self.auth,epoch='9'*32),
+            replace(self.auth,expires=fixture.NOW),
+        ):
+            with self.assertRaises(Stop):run_sweep_drill(self.lab.co,auth=bad_auth)
+            with self.assertRaises(Stop):run_lost_upload_ack_drill(self.lab.co,auth=bad_auth)
+    def test_sweep_drill_protects_objects_and_reconciles_ambiguous_unknown_create(self):
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         for ver,kwh,minute in ((2,b'0.031',b'18'),(3,b'0.032',b'19')):
             self.lab.session.ver=ver
             self.lab.session.data=fixture.DATA.replace(b'0.023',kwh).replace(b'00:16:00',b'00:'+minute+b':00')
             self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         self.assertEqual(len(self.lab.session.objects),3)
-        res=run_sweep_drill(self.lab.co)
+        # Simulate lost reply on the injected unknown-object create -> must reconcile & still clean up.
+        self.lab.session.lost=True
+        res=run_sweep_drill(self.lab.co,auth=self.auth)
         self.assertEqual(res['removed'],1)
         self.assertEqual(res['second_removed'],0)
         self.assertEqual(res['unknown'],1)
         self.assertEqual(res['protected_verified'],2)
         self.assertEqual(res['retired_absent'],1)
         self.assertTrue(res['unknown_cleaned'])
+        self.assertTrue(res['reconciled_unknown_create'])
         self.assertEqual(len(self.lab.session.objects),2)
     def test_lost_upload_ack_drill_single_post_reconciles(self):
-        res=run_lost_upload_ack_drill(self.lab.co)
+        res=run_lost_upload_ack_drill(self.lab.co,auth=self.auth)
         self.assertEqual(res['result'],'ACCEPTED')
         self.assertEqual(res['upload_posts'],1)
         self.assertEqual(res['accepted_version'],1)
@@ -63,17 +82,17 @@ class AdminHarness(unittest.TestCase):
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         s0=store.read(fixture.NOW+600)[0]
         s1=replace(s0,serial=s0.serial+1)
-        after=run_ambiguous_commit_drill(store,old_state=s0,new_state=s1,cutoff=fixture.NOW+600,interceptor=interceptor,mode='after')
+        after=run_ambiguous_commit_drill(store,auth=self.auth,old_state=s0,new_state=s1,cutoff=fixture.NOW+600,interceptor=interceptor,mode='after')
         self.assertEqual(after['commit_calls'],1)
         self.assertTrue(after['update_ok'])
         self.assertTrue(after['state_matches_new'])
         s2=replace(s1,serial=s1.serial+1)
-        before=run_ambiguous_commit_drill(store,old_state=s1,new_state=s2,cutoff=fixture.NOW+600,interceptor=interceptor,mode='before')
+        before=run_ambiguous_commit_drill(store,auth=self.auth,old_state=s1,new_state=s2,cutoff=fixture.NOW+600,interceptor=interceptor,mode='before')
         self.assertEqual(before['commit_calls'],1)
         self.assertFalse(before['update_ok'])
         self.assertTrue(before['ambiguous'])
         self.assertTrue(before['state_matches_old'])
-    def test_dispatch_cutoff_drill_blocks_and_confirms_zero_late_write(self):
+    def test_dispatch_cutoff_drill_verifies_specific_reason_and_rejects_false_positives(self):
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         s=self.lab.state()
         lab=self.lab
@@ -88,18 +107,34 @@ class AdminHarness(unittest.TestCase):
         store=Firestore(client,lab.clock,fixture.RUN,fixture.FILE,fixture.EPOCH,fixture.GEN)
         pins=Pins(store)
         m=Mutation(self.meter,'2026-01-01T00:00:00+00:00','Cooking','synthetic',0,'a'*32,fixture.EPOCH,False)
-        res=run_dispatch_cutoff_drill(store,pins,state=s,mutation=m,cutoff=lab.t+12,eligible=True)
+        res=run_dispatch_cutoff_drill(store,pins,auth=self.auth,state=s,mutation=m,cutoff=lab.t+12,eligible=True)
         self.assertTrue(res['blocked'])
+        self.assertEqual(res['reason'],'pin dispatch cutoff')
         self.assertTrue(res['receipt_absent'])
+        self.assertTrue(res['day_unchanged'])
         self.assertTrue(res['state_unchanged'])
-    def test_authority_change_drill_writes_zero_pin_or_receipt(self):
+        # Unrelated failure (invalid epoch or pre-commit unavailable without DispatchGuard cutoff) must NOT pass.
+        bad_epoch=replace(m,operation='c'*32,epoch='9'*32)
+        with self.assertRaises(Stop):
+            run_dispatch_cutoff_drill(self.lab.store,Pins(self.lab.store),auth=self.auth,state=s,mutation=bad_epoch,cutoff=lab.t+12,eligible=True)
+        no_delay_m=replace(m,operation='d'*32)
+        self.lab.loop.fault='before'
+        with self.assertRaises(Stop):
+            run_dispatch_cutoff_drill(self.lab.store,Pins(self.lab.store),auth=self.auth,state=s,mutation=no_delay_m,cutoff=lab.t+12,eligible=True)
+    def test_authority_change_drill_verifies_specific_reason_and_rejects_false_positives(self):
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         s0=self.lab.state()
         s1=replace(s0,serial=s0.serial+1)
         pins=Pins(self.lab.store)
         m=Mutation(self.meter,'2026-01-01T00:00:00+00:00','Cooking','synthetic',0,'b'*32,fixture.EPOCH,False)
-        res=run_authority_change_drill(self.lab.store,pins,state=s0,updated_state=s1,mutation=m,cutoff=fixture.NOW+600,eligible=True)
+        res=run_authority_change_drill(self.lab.store,pins,auth=self.auth,state=s0,updated_state=s1,mutation=m,cutoff=fixture.NOW+600,eligible=True)
         self.assertTrue(res['rejected'])
+        self.assertEqual(res['reason'],'authority changed')
         self.assertTrue(res['receipt_absent'])
+        self.assertTrue(res['day_unchanged'])
         self.assertEqual(res['authority_serial'],s1.serial)
-        self.assertEqual(pins.read_day(s1,self.meter,'2025-12-31',fixture.NOW+600),{})
+        # Unrelated failure (expired cutoff on pin transaction) must NOT pass as authority changed.
+        s2=replace(s1,serial=s1.serial+1)
+        m2=replace(m,operation='e'*32)
+        with self.assertRaises(Stop):
+            run_authority_change_drill(self.lab.store,pins,auth=self.auth,state=s1,updated_state=s2,mutation=m2,cutoff=fixture.NOW+1,eligible=True)
