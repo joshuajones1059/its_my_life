@@ -14,7 +14,7 @@ before(async () => {
   directory = await mkdtemp(join(tmpdir(), "pulse-private-browser-"));
   server = spawn(process.env.PULSE_PYTHON || "python", [
     "-m", "uvicorn", "private_browser_fixture:app", "--app-dir", "tests",
-    "--host", "127.0.0.1", "--port", "0",
+    "--host", "127.0.0.1", "--port", "0", "--no-use-colors",
   ], {
     env: { ...process.env, PULSE_BROWSER_TMP: directory },
     stdio: ["ignore", "ignore", "pipe"],

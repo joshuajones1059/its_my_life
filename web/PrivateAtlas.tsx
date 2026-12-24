@@ -6,7 +6,7 @@ type Stats={expected:number;elapsed:number;recorded:number;missing:number;upcomi
 type PinFields = { tag: string; text: string };
 type Memory = PinFields & { utc: string };
 type Meter = { id: string; label: string; oldest: string };
-type Day={date:string;meter:string;revision:string;as_of:string;stats:Stats;slots:Slot[];chapters:(Stats&{name:string;index:number})[];comparison:{count:number;denominator:number;current:string|null;prior:string|null;percent:string|null};pins:Memory[];oldest:string;latest:string;meters:Meter[];source_age_seconds:number;source_collected_at:string;refresh_error:string|null;stale:boolean;historical_count:number;provisional_count:number};
+type Day={authority_epoch?:string;valid_for_ms?:number;pin_generations?:Record<string,number>;date:string;meter:string;revision:string;as_of:string;stats:Stats;slots:Slot[];chapters:(Stats&{name:string;index:number})[];comparison:{count:number;denominator:number;current:string|null;prior:string|null;percent:string|null};pins:Memory[];oldest:string;latest:string;meters:Meter[];source_age_seconds:number;source_collected_at:string;refresh_error:string|null;stale:boolean;historical_count:number;provisional_count:number};
 const tags=["Personal note","Cooking","Laundry","Outage (user report)","Other"];
 const f=(v:string|null,n=2)=>v===null?"Unavailable":Number(v).toFixed(n);
 const eastern=(v:string)=>new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",month:"short",day:"numeric",hour:"numeric",minute:"2-digit",timeZoneName:"short"}).format(new Date(v));
@@ -31,11 +31,12 @@ function Orbit({day,index,onSelect,focus}:{day:Day;index:number;onSelect:(i:numb
   {n!==96&&<text x="160" y="192" textAnchor="middle" fontSize="10">{n===92?"02:00 clock change":"01:00 repeats EDT / EST"}</text>}
  </svg>
 }
-function PinEditor({ slot, existing, active, busy, onWrite }: {
+function PinEditor({ slot, existing, active, busy, cloud=false, onWrite }: {
  slot: Slot;
  existing: Memory | undefined;
  active: boolean;
  busy: boolean;
+ cloud?: boolean;
  onWrite: (fields: PinFields, remove: boolean) => Promise<void>;
 }) {
  const [draft, setDraft] = useState<Partial<PinFields>>({});
@@ -65,7 +66,7 @@ function PinEditor({ slot, existing, active, busy, onWrite }: {
        setStatus(remove ? "Pin removed." : "Pin saved privately.");
      }
    } catch {
-     if (editVersion.current === version) setStatus("Pin action failed; your draft was retained.");
+     if (editVersion.current === version) setStatus(cloud?"Pin outcome uncertain; reload authorized data.":"Pin action failed; your draft was retained.");
    } finally {
      removing.current = null;
    }
@@ -74,10 +75,11 @@ function PinEditor({ slot, existing, active, busy, onWrite }: {
  return <section className="pa-card">
    <h2>Pin a memory</h2>
    <p>{slot.label} · user recollection, not an inferred cause</p>
-   <label>Tag<select disabled={!active} value={tag} onChange={e => edit("tag", e.target.value)}>
+   {cloud&&<p className="pa-muted">Save before automatic private-view revalidation; unsaved drafts are cleared.</p>}
+   <label>Tag<select disabled={!active||(cloud&&busy)} value={tag} onChange={e => edit("tag", e.target.value)}>
      {tags.map(option => <option key={option}>{option}</option>)}
    </select></label>
-   <label>Note<textarea disabled={!active} value={text} maxLength={500} onChange={e => edit("text", e.target.value)} /></label>
+   <label>Note<textarea disabled={!active||(cloud&&busy)} value={text} maxLength={500} onChange={e => edit("text", e.target.value)} /></label>
    <div className="pa-actions">
      <button disabled={busy || !active || slot.state === "UPCOMING"} onClick={() => void save()}>Save pin</button>
      <button disabled={busy || !active || !existing} onClick={() => void save(true)}>Remove pin</button>
@@ -86,19 +88,64 @@ function PinEditor({ slot, existing, active, busy, onWrite }: {
  </section>;
 }
 
-export function PrivateAtlas(){
+export function PrivateAtlas({cloud=false}:{cloud?:boolean}){
  const [csrf,setCsrf]=useState("");const [ready,setReady]=useState(false);const [password,setPassword]=useState("");const [loginError,setLoginError]=useState("");
  const [day,setDay]=useState<Day>();const [date,setDate]=useState("");const [meter,setMeter]=useState("");const [error,setError]=useState("");const [busy,setBusy]=useState(false);
  const [selected,setSelected]=useState("");const [focus,setFocus]=useState<number|null>(null);const [forensic,setForensic]=useState(false);const [light,setLight]=useState(false);
  const [pinBusy,setPinBusy]=useState(false);
  const requestSeq=useRef(0);
+ const cloudDeadline=useRef({mono:0,wall:0});
+ const hidden=useRef(cloud&&document.visibilityState!=="visible");
+ const cloudSession=useRef(true);
+ const pinFlight=useRef(false);
+ const pendingRefresh=useRef(false);
+ const pending=useRef<{key:string;operation:string} | null>(null);
+ const clearCloud=useCallback((reset=false)=>{if(!cloud)return;document.documentElement.classList.add("pulse-concealed");requestSeq.current++;cloudDeadline.current={mono:0,wall:0};pending.current=null;pendingRefresh.current=false;setDay(undefined);setBusy(false);setSelected("");setFocus(null);if(reset){setDate("");setMeter("")}},[cloud]);
+ useLayoutEffect(()=>{
+   if(!cloud)return;
+   const d=cloudDeadline.current;
+   if(day&&cloudSession.current&&!hidden.current&&d.mono>performance.now()&&d.wall>Date.now())document.documentElement.classList.remove("pulse-concealed");
+   else document.documentElement.classList.add("pulse-concealed");
+   return()=>document.documentElement.classList.remove("pulse-concealed");
+ },[cloud,day]);
+ useEffect(()=>{
+   if(!cloud)return;
+   const guard=()=>{const d=cloudDeadline.current;if(d.mono&&(performance.now()>=d.mono||Date.now()>=d.wall))clearCloud()};
+   const conceal=()=>{hidden.current=true;clearCloud(true)};
+   const visibility=()=>{if(document.visibilityState!=="visible")conceal();else{hidden.current=false;if(pinFlight.current)pendingRefresh.current=true;else void refreshRef.current()}};
+   const show=()=>{hidden.current=document.visibilityState!=="visible";if(!hidden.current){if(pinFlight.current)pendingRefresh.current=true;else void refreshRef.current()}};
+   const t=window.setInterval(guard,250);
+   document.addEventListener("visibilitychange",visibility);window.addEventListener("pagehide",conceal);window.addEventListener("pageshow",show);
+   return()=>{clearInterval(t);document.removeEventListener("visibilitychange",visibility);window.removeEventListener("pagehide",conceal);window.removeEventListener("pageshow",show)};
+ },[cloud,clearCloud]);
+ const refreshRef=useRef<()=>Promise<void>>(async()=>{});
  useEffect(()=>{void call<{csrf:string}>("session").then(r=>setCsrf(r.csrf)).catch(()=>{}).finally(()=>setReady(true))},[]);
  async function login(e:FormEvent){e.preventDefault();setLoginError("");try{const r=await call<{csrf:string}>("login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password})});setCsrf(r.csrf);setPassword("")}catch(err){setLoginError(String(err).includes("429")?"Too many attempts; try again in a minute.":"Sign in failed.")}}
- const refresh=useCallback(async()=>{if(!csrf)return;const seq=++requestSeq.current;setBusy(true);try{
+ const refresh=useCallback(async()=>{if(!csrf)return;
+ if(cloud){
+   if(!cloudSession.current||hidden.current||pinFlight.current)return;
+   // Hide and discard prior private data before a provider observation can revoke its lease.
+   clearCloud();
+ }
+ const seq=++requestSeq.current;setBusy(true);try{
  const q=new URLSearchParams();if(date)q.set("day",date);if(meter)q.set("meter",meter);
- const data=await call<Day>("day?"+q.toString());if(seq!==requestSeq.current)return;setDay(data);setError("");
+ if(cloud){
+   if(hidden.current||!cloudSession.current)return;
+   // An explicit bounded check; the service skips fresh leases. Never rely on cached errors.
+   await call("refresh",{method:"POST",headers:{"X-Pulse-CSRF":csrf}});
+   if(seq!==requestSeq.current||hidden.current||!cloudSession.current)return;
+ }
+ const started=performance.now(),wallStarted=Date.now();
+ const data=cloud?await call<Day>("day",{method:"POST",headers:{"Content-Type":"application/json","X-Pulse-CSRF":csrf},body:JSON.stringify({day:date||null,meter:meter||null})}):await call<Day>("day?"+q.toString());if(seq!==requestSeq.current)return;
+ if(cloud){
+   const ttl=data.valid_for_ms;
+   if(!cloudSession.current||hidden.current||typeof ttl!=="number"||!Number.isFinite(ttl)||ttl<=0||ttl>295000||performance.now()>=started+ttl||Date.now()>=wallStarted+ttl||!data.authority_epoch||!data.pin_generations)throw new Error("Authority expired");
+   cloudDeadline.current={mono:started+ttl,wall:wallStarted+ttl};
+ }
+ setDay(data);setError("");
  setSelected(old=>data.slots.some(s=>s.utc===old)?old:data.slots[0]!.utc)
- }catch(err){if(seq!==requestSeq.current)return;if(String(err).includes("401")){setCsrf("");setDay(undefined)}else setError("Refresh failed. Previously loaded values remain visible, if available.")}finally{if(seq===requestSeq.current)setBusy(false)}},[csrf,date,meter]);
+ }catch(err){if(seq!==requestSeq.current)return;if(cloud){clearCloud();setError("Private data unavailable. Try Refresh.");if(String(err).includes("401")){cloudSession.current=false;setCsrf("")}}else if(String(err).includes("401")){setCsrf("");setDay(undefined)}else setError("Refresh failed. Previously loaded values remain visible, if available.")}finally{if(seq===requestSeq.current)setBusy(false)}},[csrf,date,meter,cloud,clearCloud]);
+ useLayoutEffect(()=>{refreshRef.current=refresh},[refresh]);
  useEffect(()=>{void refresh();const timer=window.setInterval(()=>void refresh(),60000);return()=>{clearInterval(timer);requestSeq.current++}},[refresh]);
  const i=day?Math.max(0,day.slots.findIndex(s=>s.utc===selected)):0;const slot=day?.slots[i];const anchor=day&&slot?day.meter+":"+slot.utc:"";
  const existing=day?.pins.find(p=>p.utc===slot?.utc);
@@ -124,15 +171,30 @@ export function PrivateAtlas(){
    setFocus(null);
  }
  async function writePin(fields: PinFields, remove: boolean) {
-   if (!day || !slot || !activeAnchor) return;
+   if (!day || !slot || !activeAnchor) {if(cloud)throw new Error("View changed");return;}
+   if(cloud&&(!cloudSession.current||hidden.current||pinFlight.current||performance.now()>=cloudDeadline.current.mono||Date.now()>=cloudDeadline.current.wall)){clearCloud();throw new Error("Authority expired")}
    const target = { meter: day.meter, utc: slot.utc, ...fields };
+   const expected=day.pin_generations?.[slot.utc]??0;
+   const key=JSON.stringify([day.authority_epoch,target,expected,remove]);
+   if(cloud&&pending.current?.key!==key)pending.current={key,operation:crypto.randomUUID().replaceAll("-","")};
+   const body=cloud?{...target,epoch:day.authority_epoch,expected,operation:pending.current!.operation}:target;
+   const seq=requestSeq.current;
+   if(cloud)pinFlight.current=true;
    setPinBusy(true);
    try {
      await call("pin", {
        method: remove ? "DELETE" : "PUT",
        headers: { "Content-Type": "application/json", "X-Pulse-CSRF": csrf },
-       body: JSON.stringify(target),
+       body: JSON.stringify(body),
      });
+     if(cloud){
+       pending.current=null;
+       pinFlight.current=false;
+       if(!cloudSession.current||hidden.current||seq!==requestSeq.current)return;
+       clearCloud();
+       await refreshRef.current();
+       return;
+     }
      const view = currentView.current;
      if (view.csrf !== csrf) return;
      // The loaded day may still be visible when navigation is waiting for a response.
@@ -144,25 +206,38 @@ export function PrivateAtlas(){
      if (view.requestedDate === day.date && view.requestedMeter === target.meter) {
        void view.refresh();
      }
+   } catch(err) {
+     if(cloud&&cloudSession.current&&!hidden.current&&seq===requestSeq.current){clearCloud();setError("Pin outcome not displayed. Refresh before editing again.");}
+     throw err;
    } finally {
+     if(cloud){
+       pinFlight.current=false;
+       if(pendingRefresh.current){
+         pendingRefresh.current=false;
+         if(cloudSession.current&&!hidden.current)void refreshRef.current();
+       }
+     }
      setPinBusy(false);
    }
  }
- async function logout(){try{await call("logout",{method:"POST",headers:{"X-Pulse-CSRF":csrf}});requestSeq.current++;setCsrf("");setDay(undefined);setDate("");setMeter("");setPassword("")}catch{setError("Sign-out failed; retry.")}}
+ async function logout(){
+   if(cloud){cloudSession.current=false;clearCloud(true);setCsrf("");setPassword("");try{await call("logout",{method:"POST",headers:{"X-Pulse-CSRF":csrf}})}catch{/* view remains closed */}return;}
+   try{await call("logout",{method:"POST",headers:{"X-Pulse-CSRF":csrf}});requestSeq.current++;setCsrf("");setDay(undefined);setDate("");setMeter("");setPassword("")}catch{setError("Sign-out failed; retry.")}
+ }
  const c=day?.comparison;
  return <main className={"pa-shell"+(light?" pa-light":"")}>
- <header className="pa-head"><div><span className="pa-kicker">its_my_life / electricity</span><h1>Pulse Atlas ✳</h1></div><div className="pa-actions"><button onClick={()=>setLight(!light)}>{light?"Dark":"Light"} mode</button>{csrf&&<button onClick={()=>void logout()}>Sign out</button>}</div></header>
- {!ready?<p>Checking private session…</p>:!csrf?<section className="pa-card"><h2>Private dashboard</h2><p>Sign in to explore your electricity diary.</p><form onSubmit={login}><label htmlFor="pa-password">Access password</label><input id="pa-password" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} required/><button type="submit">Sign in</button>{loginError&&<p role="alert">{loginError}</p>}</form></section>:<>
- <section className="pa-card"><div className="pa-kicker">Private development · recorded electricity</div><h2>{day?dateName(day.date):"Loading day…"}</h2>
- <div className="pa-actions"><button aria-label="Previous day" disabled={!day||busy||day.date===day.oldest} onClick={()=>{if(day)setDate(stepDate(day.date,-1));setFocus(null)}}>←</button><input aria-label="Choose Syracuse date" type="date" value={date||day?.date||""} min={oldest} max={day?.latest} onChange={e=>{if(e.currentTarget.value && !e.currentTarget.validity.valid)return;setDate(e.currentTarget.value);setFocus(null)}}/><button aria-label="Next day" disabled={!day||busy||day.date===day.latest} onClick={()=>{if(day)setDate(stepDate(day.date,1));setFocus(null)}}>→</button><button onClick={showToday}>Today</button><button onClick={()=>void refresh()} disabled={busy}>Refresh</button></div>
- {day&&day.meters.length>1&&<label>Meter <select value={requestedMeter} onChange={e=>switchMeter(e.target.value)}>{day.meters.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}</select></label>}
+ <header className="pa-head"><div><span className="pa-kicker">its_my_life / electricity</span><h1>Pulse Atlas ✳</h1></div><div className="pa-actions"><button onClick={()=>setLight(!light)}>{light?"Dark":"Light"} mode</button>{csrf&&<button onClick={()=>void logout()}>{cloud?"Clear view":"Sign out"}</button>}</div></header>
+ {!ready?<p>Checking private session…</p>:!csrf&&cloud?<section className="pa-card"><h2>Private view closed</h2><p>Reload to reopen through Google sign-in.</p><button onClick={()=>window.location.reload()}>Reopen</button></section>:!csrf?<section className="pa-card"><h2>Private dashboard</h2><p>Sign in to explore your electricity diary.</p><form onSubmit={login}><label htmlFor="pa-password">Access password</label><input id="pa-password" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} required/><button type="submit">Sign in</button>{loginError&&<p role="alert">{loginError}</p>}</form></section>:<>
+ <section className="pa-card"><div className="pa-kicker">{cloud?"Cloud feasibility · synthetic electricity":"Private development · recorded electricity"}</div><h2 data-pulse-sensitive={cloud&&day?"true":undefined}>{day?dateName(day.date):"Loading day…"}</h2>
+ <div className="pa-actions"><button aria-label="Previous day" disabled={!day||busy||(cloud&&pinBusy)||day.date===day.oldest} onClick={()=>{if(day)setDate(stepDate(day.date,-1));setFocus(null)}}>←</button><input data-pulse-sensitive={cloud?"true":undefined} aria-label="Choose Syracuse date" disabled={cloud&&pinBusy} type="date" value={date||day?.date||""} min={oldest} max={day?.latest} onChange={e=>{if(e.currentTarget.value && !e.currentTarget.validity.valid)return;setDate(e.currentTarget.value);setFocus(null)}}/><button aria-label="Next day" disabled={!day||busy||(cloud&&pinBusy)||day.date===day.latest} onClick={()=>{if(day)setDate(stepDate(day.date,1));setFocus(null)}}>→</button><button onClick={showToday} disabled={cloud&&pinBusy}>Today</button><button onClick={()=>void refresh()} disabled={busy||(cloud&&pinBusy)}>Refresh</button></div>
+ {day&&day.meters.length>1&&<label data-pulse-sensitive={cloud?"true":undefined}>Meter <select disabled={cloud&&pinBusy} value={requestedMeter} onChange={e=>switchMeter(e.target.value)}>{day.meters.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}</select></label>}
  {error&&<p className="pa-warning" role="alert">{error}</p>}
- {day&&<><p className={day.stale?"pa-warning":"pa-muted"}>{day.stale?"Stale snapshot · ":""}{day.refresh_error?"Retained meter data collected ":"Meter data collected "}{eastern(day.source_collected_at)} · auto-refresh every minute · {Math.floor(day.source_age_seconds/60)} min old</p>{day.refresh_error&&<p className="pa-warning" role="alert">{day.refresh_error}</p>}<div className="pa-metrics">{[["Recorded energy",f(day.stats.kwh)+(day.stats.kwh===null?"":" kWh")],["Coverage",day.stats.recorded+"/"+day.stats.elapsed],["Observed peak",f(day.stats.peak_kw)+(day.stats.peak_kw===null?"":" kW")]].map(([k,v])=><div key={k}><strong>{v}</strong><span>{k}</span></div>)}</div><p>{day.provisional_count} provisional · {day.historical_count} historical AMI · {day.stats.missing} missing · {day.stats.upcoming} upcoming</p><button onClick={()=>setForensic(!forensic)} aria-pressed={forensic}>{forensic?"Inventive":"Forensic"} voice</button><p aria-live="polite">{day.stats.kwh===null?"No recorded energy; missing does not mean zero.":forensic?f(day.stats.kwh)+" kWh over "+day.stats.recorded+" recorded intervals; "+day.stats.zero+" reported zero.":"Your home recorded "+f(day.stats.kwh)+" kWh across "+day.stats.recorded+" quarters. The orbit tells the rest."}</p></>}
+ {day&&<div data-pulse-sensitive={cloud?"true":undefined}><p className={day.stale?"pa-warning":"pa-muted"}>{day.stale?"Stale snapshot · ":""}{day.refresh_error?"Retained meter data collected ":"Meter data collected "}{eastern(day.source_collected_at)} · auto-refresh every minute · {Math.floor(day.source_age_seconds/60)} min old</p>{day.refresh_error&&<p className="pa-warning" role="alert">{day.refresh_error}</p>}<div className="pa-metrics">{[["Recorded energy",f(day.stats.kwh)+(day.stats.kwh===null?"":" kWh")],["Coverage",day.stats.recorded+"/"+day.stats.elapsed],["Observed peak",f(day.stats.peak_kw)+(day.stats.peak_kw===null?"":" kW")]].map(([k,v])=><div key={k}><strong>{v}</strong><span>{k}</span></div>)}</div><p>{day.provisional_count} provisional · {day.historical_count} historical AMI · {day.stats.missing} missing · {day.stats.upcoming} upcoming</p><button onClick={()=>setForensic(!forensic)} aria-pressed={forensic}>{forensic?"Inventive":"Forensic"} voice</button><p aria-live="polite">{day.stats.kwh===null?"No recorded energy; missing does not mean zero.":forensic?f(day.stats.kwh)+" kWh over "+day.stats.recorded+" recorded intervals; "+day.stats.zero+" reported zero.":"Your home recorded "+f(day.stats.kwh)+" kWh across "+day.stats.recorded+" quarters. The orbit tells the rest."}</p></div>}
  </section>
- {day&&slot&&<div className="pa-grid"><section className="pa-card"><h2>Daily orbit · {day.stats.expected} quarters</h2><Orbit day={day} index={i} onSelect={choose} focus={focus}/><p className="pa-muted">Green: historical AMI · amber: provisional · violet: reported zero · hatch: missing · gray: upcoming</p><div className="pa-readout" aria-live="polite"><strong>{slot.label} ({slot.local.slice(-6)})</strong><p>{slot.state==="MISSING"?"NULL · missing":slot.state==="UPCOMING"?"Upcoming":slot.state==="TRUE_ZERO"?"Reported zero": "Recorded"} · {f(slot.kwh)}{slot.kwh!==null?" kWh · "+f(slot.kw)+" kW":""}</p><p className="pa-muted">{slot.quality==="near_real_time_unverified"?"Provisional NRT":slot.quality==="ami_historical_15min"?"Historical AMI (not billing verified)":slot.known_dst_gap?"Known DST gap":"No observation"} · UTC {slot.utc}</p><p>{f(slot.baseline)} {slot.baseline!==null?"kWh":""} positive historical median · {slot.baseline_n} reference dates</p></div><div className="pa-actions"><button aria-label="Previous interval" disabled={i===0} onClick={()=>choose(i-1)}>←</button><select aria-label="Choose interval" value={i} onChange={e=>choose(Number(e.target.value))}>{day.slots.map((s,j)=><option key={s.utc} value={j}>{s.label} ({s.local.slice(-6)})</option>)}</select><button aria-label="Next interval" disabled={i===day.slots.length-1} onClick={()=>choose(i+1)}>→</button></div></section>
+ {day&&slot&&<div className="pa-grid" data-pulse-sensitive={cloud?"true":undefined}><section className="pa-card"><h2>Daily orbit · {day.stats.expected} quarters</h2><Orbit day={day} index={i} onSelect={choose} focus={focus}/><p className="pa-muted">Green: historical AMI · amber: provisional · violet: reported zero · hatch: missing · gray: upcoming</p><div className="pa-readout" aria-live="polite"><strong>{slot.label} ({slot.local.slice(-6)})</strong><p>{slot.state==="MISSING"?"NULL · missing":slot.state==="UPCOMING"?"Upcoming":slot.state==="TRUE_ZERO"?"Reported zero": "Recorded"} · {f(slot.kwh)}{slot.kwh!==null?" kWh · "+f(slot.kw)+" kW":""}</p><p className="pa-muted">{slot.quality==="near_real_time_unverified"?"Provisional NRT":slot.quality==="ami_historical_15min"?"Historical AMI (not billing verified)":slot.known_dst_gap?"Known DST gap":"No observation"} · UTC {slot.utc}</p><p>{f(slot.baseline)} {slot.baseline!==null?"kWh":""} positive historical median · {slot.baseline_n} reference dates</p></div><div className="pa-actions"><button aria-label="Previous interval" disabled={i===0} onClick={()=>choose(i-1)}>←</button><select aria-label="Choose interval" value={i} onChange={e=>choose(Number(e.target.value))}>{day.slots.map((s,j)=><option key={s.utc} value={j}>{s.label} ({s.local.slice(-6)})</option>)}</select><button aria-label="Next interval" disabled={i===day.slots.length-1} onClick={()=>choose(i+1)}>→</button></div></section>
  <div className="pa-stack"><section className="pa-card"><h2>Four chapters</h2>{day.chapters.map(ch=><button className="pa-chapter" aria-pressed={focus===ch.index} key={ch.index} onClick={()=>choose(day.slots.findIndex(s=>s.chapter===ch.index))}><span>{ch.name}<small>{ch.recorded}/{ch.elapsed} observed</small></span><strong>{f(ch.kwh)}{ch.kwh!==null?" kWh":""}</strong></button>)}</section>
  <section className="pa-card"><h2>Same time, last week</h2><p>{c!.count}/{c!.denominator} matched quarters · {f(c!.current)} vs {f(c!.prior)}{c!.current!==null&&c!.prior!==null?" kWh":""}</p><p>{c!.percent===null?"Percent unavailable":Number(c!.percent).toFixed(1)+"% matched change"}</p><small>Includes recorded provisional values; subject to correction. Not a whole-week conclusion.</small></section>
- <PinEditor key={activeAnchor} slot={slot} existing={existing} active={!!activeAnchor} busy={pinBusy} onWrite={writePin} /><section className="pa-card"><h2>Ledger / weather</h2><p>Rate unavailable. Weather, calibrated mood scores and appliance inference are not connected.</p></section></div></div>}
+ <PinEditor key={activeAnchor} slot={slot} existing={existing} active={!!activeAnchor} busy={pinBusy} cloud={cloud} onWrite={writePin} /><section className="pa-card"><h2>Ledger / weather</h2><p>Rate unavailable. Weather, calibrated mood scores and appliance inference are not connected.</p></section></div></div>}
  </>}
  </main>
 }
