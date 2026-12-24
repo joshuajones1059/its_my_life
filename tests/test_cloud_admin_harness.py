@@ -118,7 +118,7 @@ class AdminHarness(unittest.TestCase):
         self.assertFalse(any(m=='DELETE' for m,_,_ in lab2.session.calls))
         for name,(g,_) in objs_before.items():
             self.assertEqual(lab2.session.objects[name][0],g)
-    def test_sweep_drill_preserves_preexisting_collision_and_ownership_mismatch(self):
+    def test_sweep_drill_preserves_preexisting_412_collision(self):
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         s=self.lab.state()
         target=f'{s.run}/{s.control.epoch}/{s.seq+100}'
@@ -127,33 +127,18 @@ class AdminHarness(unittest.TestCase):
         pre_gen=self.lab.session.seq
         pre_bytes=b'{"preexisting":"do-not-delete"}'
         self.lab.session.objects[target]=(pre_gen,pre_bytes)
-        with self.assertRaises(Stop):
+        with self.assertRaises(Stop) as ctx:
             run_sweep_drill(self.lab.co,auth=self.auth)
+        self.assertEqual(ctx.exception.args,('unknown probe slot already occupied',))
         self.assertEqual(self.lab.session.objects.get(target),(pre_gen,pre_bytes))
-    def test_sweep_drill_cleans_up_owned_probe_after_malformed_create_response(self):
+    def test_sweep_drill_preserves_foreign_object_on_ambiguous_create(self):
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         s=self.lab.state()
         target=f'{s.run}/{s.control.epoch}/{s.seq+100}'
-        orig_req=self.lab.session.request
-        mangled={'done':False}
-        def mangle_create_reply(method,url,**kw):
-            p=kw.get('params') or {}
-            resp=orig_req(method,url,**kw)
-            if method=='POST' and p.get('name')==target and not mangled['done']:
-                mangled['done']=True
-                # Object was already stored in self.lab.session.objects, but reply JSON is malformed.
-                return fixture.Resp(200,b'{malformed-json')
-            return resp
-        self.lab.session.request=mangle_create_reply
-        try:
-            with self.assertRaises(Stop) as ctx:
-                run_sweep_drill(self.lab.co,auth=self.auth)
-            self.assertEqual(ctx.exception.args,('unknown probe create response invalid',))
-        finally:
-            self.lab.session.request=orig_req
-        # Probe ownership was verified via unique payload and cleaned up automatically.
-        self.assertNotIn(target,self.lab.session.objects)
-        # Ambiguous create where existing object has different payload -> ownership mismatch -> MUST survive untouched.
+        self.lab.session.seq+=1
+        pre_gen=self.lab.session.seq
+        pre_bytes=b'{"preexisting":"foreign-object"}'
+        self.lab.session.objects[target]=(pre_gen,pre_bytes)
         orig_req=self.lab.session.request
         dropped={'done':False}
         def drop_create(method,url,**kw):
@@ -193,6 +178,116 @@ class AdminHarness(unittest.TestCase):
             self.lab.session.request=orig_req
         # Probe ownership was verified via unique payload and cleaned up automatically.
         self.assertNotIn(target,self.lab.session.objects)
+    def test_sweep_drill_reconciles_uncertain_http_503_outcomes(self):
+        from pulse_atlas.cloud.providers import ApiError
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        s=self.lab.state()
+        target=f'{s.run}/{s.control.epoch}/{s.seq+100}'
+        orig_req=self.lab.session.request
+        # 1. Applied-then-503: single POST, ownership verified, owned probe cleaned up.
+        posts={'n':0}
+        def applied_then_503(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==target:
+                posts['n']+=1
+                orig_req(method,url,**kw)
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=applied_then_503
+        try:
+            with self.assertRaises(Stop) as ctx:
+                run_sweep_drill(self.lab.co,auth=self.auth)
+            self.assertEqual(ctx.exception.args,('unknown probe create uncertain HTTP failure',))
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(posts['n'],1)
+        self.assertNotIn(target,self.lab.session.objects)
+        # 2. Rejected-503 (never applied): single POST, 404 metadata confirms absent, zero DELETEs.
+        posts['n']=0;dels={'n':0}
+        def rejected_503(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='DELETE':dels['n']+=1
+            if method=='POST' and p.get('name')==target:
+                posts['n']+=1
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=rejected_503
+        try:
+            with self.assertRaises(ApiError):
+                run_sweep_drill(self.lab.co,auth=self.auth)
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(posts['n'],1)
+        self.assertEqual(dels['n'],0)
+        # 3. Foreign-object + 503: ownership mismatch preserves foreign object untouched.
+        self.lab.session.seq+=1
+        fg=self.lab.session.seq;fb=b'{"foreign":"keep-me"}'
+        self.lab.session.objects[target]=(fg,fb)
+        def foreign_503(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==target:
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=foreign_503
+        try:
+            with self.assertRaises(Stop) as ctx:
+                run_sweep_drill(self.lab.co,auth=self.auth)
+            self.assertEqual(ctx.exception.args,('unknown probe ownership mismatch',))
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(self.lab.session.objects.get(target),(fg,fb))
+        del self.lab.session.objects[target]
+        # 4. Applied-then-503 + unavailable readback -> UnresolvedCleanupError with unresolved_readback, zero DELETEs.
+        dels['n']=0
+        def applied_503_unreadable(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='DELETE':dels['n']+=1
+            if method=='POST' and p.get('name')==target:
+                orig_req(method,url,**kw)
+                return fixture.Session.err(503,'backendError')
+            if method=='GET' and '%2F101' in url and p.get('alt')=='media':
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=applied_503_unreadable
+        try:
+            with self.assertRaises(UnresolvedCleanupError) as ctx_rb:
+                run_sweep_drill(self.lab.co,auth=self.auth)
+            self.assertEqual(ctx_rb.exception.checkpoint['cleanup_status'],'unresolved_readback')
+            self.assertFalse(ctx_rb.exception.checkpoint['ownership_confirmed'])
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(dels['n'],0)
+        del self.lab.session.objects[target]
+        # 5. Applied-then-503 + authorization expiry -> UnresolvedCleanupError with unresolved_expired, zero post-expiry calls.
+        short_auth=replace(self.auth,expires=self.lab.t+5)
+        post_exp_calls={'n':0};expired={'yes':False}
+        def applied_503_then_expire(method,url,**kw):
+            p=kw.get('params') or {}
+            if expired['yes']:post_exp_calls['n']+=1
+            if method=='POST' and p.get('name')==target:
+                orig_req(method,url,**kw)
+                self.lab.t+=6;self.lab.m+=6;expired['yes']=True
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=applied_503_then_expire
+        try:
+            with self.assertRaises(UnresolvedCleanupError) as ctx_ex:
+                run_sweep_drill(self.lab.co,auth=short_auth)
+            self.assertEqual(ctx_ex.exception.checkpoint['cleanup_status'],'unresolved_expired')
+            self.assertFalse(ctx_ex.exception.checkpoint['ownership_confirmed'])
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(post_exp_calls['n'],0)
+    def test_no_duplicate_test_methods_in_cloud_suites(self):
+        import ast
+        from pathlib import Path
+        tests_dir=Path(__file__).resolve().parent
+        for path in sorted(tests_dir.glob('test_cloud_*.py')):
+            tree=ast.parse(path.read_text(encoding='utf-8'),filename=str(path))
+            for node in tree.body:
+                if isinstance(node,ast.ClassDef):
+                    names=[n.name for n in node.body if isinstance(n,ast.FunctionDef) and n.name.startswith('test_')]
+                    self.assertEqual(len(names),len(set(names)),f'duplicate test methods in {path.name}:{node.name}')
     def test_sweep_drill_reconciles_ambiguous_create_and_ambiguous_cleanup(self):
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         for ver,kwh,minute in ((2,b'0.031',b'18'),(3,b'0.032',b'19')):

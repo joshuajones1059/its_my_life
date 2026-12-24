@@ -389,3 +389,146 @@ class AdminRecovery(unittest.TestCase):
         self.assertEqual(cp6['copied_days'],0)
         self.assertEqual(cp6['day_commit_status'],'not_started')
         self.assertFalse(cp6['locked_installed'])
+    def test_recovery_cache_copy_reconciles_uncertain_http_503_outcomes(self):
+        from pulse_atlas.cloud.providers import ApiError
+        cutoff=fixture.NOW+600
+        baseline=capture_nonrollback_evidence(self.lab.store,self.lab.objects,meters=self.lab.co.meters,cutoff=cutoff)
+        owner_note_digest=inventory_digest(baseline.day_docs)
+        orig_req=self.lab.session.request
+        # 1. Applied-then-503: single POST, reconciled via metadata + exact readback, recovery succeeds.
+        clone1,restore1=self._clone_restore_loop()
+        e1='1'*32;auth1=replace(self.auth,epoch=e1)
+        restore1=Firestore(restore1.client,self.lab.clock,RESTORE_DB,fixture.FILE,e1,fixture.GEN)
+        posts={'n':0}
+        def applied_503(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==f'{fixture.RUN}/{e1}/1':
+                posts['n']+=1
+                orig_req(method,url,**kw)
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=applied_503
+        try:
+            res=execute_recovery_copy_forward(
+                auth=auth1,baseline=baseline,restore_store=restore1,objects=self.lab.objects,
+                key_digest=digest(fixture.KEY),expected_key_digest=digest(fixture.KEY),
+                expected_note_inventory_digest=owner_note_digest,meters=self.lab.co.meters,
+                old_runtime_fenced=True,epoch_reserved=True,rollback_reviewed=True,cutoff=cutoff,
+            )
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(posts['n'],1)
+        self.assertTrue(res.reconciled_ambiguous)
+        self.assertEqual(res.copied_days,2)
+        # 2. Rejected-503 (never applied): single POST, PartialRecoveryError with cache_status == 'confirmed_absent'.
+        clone2,restore2=self._clone_restore_loop()
+        e2='2'*31+'a';auth2=replace(self.auth,epoch=e2)
+        restore2=Firestore(restore2.client,self.lab.clock,RESTORE_DB,fixture.FILE,e2,fixture.GEN)
+        posts['n']=0
+        def rejected_503(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==f'{fixture.RUN}/{e2}/1':
+                posts['n']+=1
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=rejected_503
+        try:
+            with self.assertRaises(PartialRecoveryError) as ctx2:
+                execute_recovery_copy_forward(
+                    auth=auth2,baseline=baseline,restore_store=restore2,objects=self.lab.objects,
+                    key_digest=digest(fixture.KEY),expected_key_digest=digest(fixture.KEY),
+                    expected_note_inventory_digest=owner_note_digest,meters=self.lab.co.meters,
+                    old_runtime_fenced=True,epoch_reserved=True,rollback_reviewed=True,cutoff=cutoff,
+                )
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(posts['n'],1)
+        self.assertEqual(ctx2.exception.checkpoint['cache_status'],'confirmed_absent')
+        # 3. Foreign object at target + 503 -> byte mismatch caught, PartialRecoveryError, foreign object preserved.
+        clone3,restore3=self._clone_restore_loop()
+        e3='3'*31+'a';auth3=replace(self.auth,epoch=e3)
+        restore3=Firestore(restore3.client,self.lab.clock,RESTORE_DB,fixture.FILE,e3,fixture.GEN)
+        t3=f'{fixture.RUN}/{e3}/1'
+        self.lab.session.seq+=1
+        fg=self.lab.session.seq;fb=b'{"foreign":"recovery-slot"}'
+        self.lab.session.objects[t3]=(fg,fb)
+        def foreign_503(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==t3:
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=foreign_503
+        try:
+            with self.assertRaises(PartialRecoveryError) as ctx3:
+                execute_recovery_copy_forward(
+                    auth=auth3,baseline=baseline,restore_store=restore3,objects=self.lab.objects,
+                    key_digest=digest(fixture.KEY),expected_key_digest=digest(fixture.KEY),
+                    expected_note_inventory_digest=owner_note_digest,meters=self.lab.co.meters,
+                    old_runtime_fenced=True,epoch_reserved=True,rollback_reviewed=True,cutoff=cutoff,
+                )
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(ctx3.exception.checkpoint['stage'],'copy_cache_readback')
+        self.assertEqual(ctx3.exception.checkpoint['cache_status'],'present_unverified')
+        self.assertEqual(self.lab.session.objects.get(t3),(fg,fb))
+        # Definitive HTTP 412 still preserves foreign object without reconciliation delete.
+        with self.assertRaises(ApiError):
+            execute_recovery_copy_forward(
+                auth=auth3,baseline=baseline,restore_store=restore3,objects=self.lab.objects,
+                key_digest=digest(fixture.KEY),expected_key_digest=digest(fixture.KEY),
+                expected_note_inventory_digest=owner_note_digest,meters=self.lab.co.meters,
+                old_runtime_fenced=True,epoch_reserved=True,rollback_reviewed=True,cutoff=cutoff,
+            )
+        self.assertEqual(self.lab.session.objects.get(t3),(fg,fb))
+        # 4. Applied-then-503 + unavailable metadata readback -> PartialRecoveryError with cache_status == 'uncertain'.
+        clone4,restore4=self._clone_restore_loop()
+        e4='4'*31+'a';auth4=replace(self.auth,epoch=e4)
+        restore4=Firestore(restore4.client,self.lab.clock,RESTORE_DB,fixture.FILE,e4,fixture.GEN)
+        t4=f'{fixture.RUN}/{e4}/1'
+        def applied_503_meta_fail(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==t4:
+                orig_req(method,url,**kw)
+                return fixture.Session.err(503,'backendError')
+            if method=='GET' and e4 in url:
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=applied_503_meta_fail
+        try:
+            with self.assertRaises(PartialRecoveryError) as ctx4:
+                execute_recovery_copy_forward(
+                    auth=auth4,baseline=baseline,restore_store=restore4,objects=self.lab.objects,
+                    key_digest=digest(fixture.KEY),expected_key_digest=digest(fixture.KEY),
+                    expected_note_inventory_digest=owner_note_digest,meters=self.lab.co.meters,
+                    old_runtime_fenced=True,epoch_reserved=True,rollback_reviewed=True,cutoff=cutoff,
+                )
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(ctx4.exception.checkpoint['cache_status'],'uncertain')
+        # 5. Applied-then-503 + auth expiry -> PartialRecoveryError with cache_status == 'uncertain' and zero post-expiry calls.
+        clone5,restore5=self._clone_restore_loop()
+        e5='5'*31+'a';short_auth5=replace(self.auth,epoch=e5,expires=self.lab.t+5)
+        restore5=Firestore(restore5.client,self.lab.clock,RESTORE_DB,fixture.FILE,e5,fixture.GEN)
+        t5=f'{fixture.RUN}/{e5}/1'
+        post_exp={'n':0};expired={'yes':False}
+        def applied_503_expire(method,url,**kw):
+            p=kw.get('params') or {}
+            if expired['yes']:post_exp['n']+=1
+            if method=='POST' and p.get('name')==t5:
+                orig_req(method,url,**kw)
+                self.lab.t+=6;self.lab.m+=6;expired['yes']=True
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=applied_503_expire
+        try:
+            with self.assertRaises(PartialRecoveryError) as ctx5:
+                execute_recovery_copy_forward(
+                    auth=short_auth5,baseline=baseline,restore_store=restore5,objects=self.lab.objects,
+                    key_digest=digest(fixture.KEY),expected_key_digest=digest(fixture.KEY),
+                    expected_note_inventory_digest=owner_note_digest,meters=self.lab.co.meters,
+                    old_runtime_fenced=True,epoch_reserved=True,rollback_reviewed=True,cutoff=self.lab.t+600,
+                )
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(ctx5.exception.checkpoint['cache_status'],'uncertain')
+        self.assertEqual(post_exp['n'],0)

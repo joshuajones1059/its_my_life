@@ -15,10 +15,13 @@ from .providers import Stop,ApiError,Ambiguous,segment
 from .run_manifest import validate as validate_scope
 
 class UnresolvedCleanupError(Stop):
-    """Raised when drill authorization expires before probe cleanup can be confirmed."""
+    """Raised when probe ownership or cleanup cannot be confirmed."""
     def __init__(self,message:str,checkpoint:dict):
         super().__init__(message)
         self.checkpoint=dict(checkpoint)
+
+def _uncertain_http(err:ApiError)->bool:
+    return err.status in (408,499) or 500<=err.status<600
 
 @dataclass(frozen=True)
 class HarnessAuthorization:
@@ -120,28 +123,70 @@ def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,pa
             clock.remaining(end)
             try:
                 owned_gen=co.objects.create(unknown_name,probe_payload,end)
-            except ApiError as err:
-                # Definitive rejection (including HTTP 412 pre-existing collision): never delete pre-existing object.
-                if err.status==412:
-                    raise Stop('unknown probe slot already occupied') from err
-                raise
-            except (Ambiguous,Stop) as err:
-                # Transport ambiguity OR malformed/invalid/expired upload response: upload may have applied on GCS.
+            except (ApiError,Ambiguous,Stop) as err:
+                if isinstance(err,ApiError) and not _uncertain_http(err):
+                    # Definitive rejection (including HTTP 412 pre-existing collision): never delete pre-existing object.
+                    if err.status==412:
+                        raise Stop('unknown probe slot already occupied') from err
+                    raise
+                # Transport ambiguity, uncertain HTTP 5xx/timeout, or malformed/expired reply: upload may have applied.
                 ambiguous_create=True
+                try:
+                    clock.remaining(end)
+                except Stop as exp_err:
+                    ambiguous_create=False
+                    raise UnresolvedCleanupError('authorization expired after uncertain sweep probe upload',{
+                        'object_name':unknown_name,
+                        'owned_generation':None,
+                        'ownership_confirmed':False,
+                        'cleanup_status':'unresolved_expired',
+                    }) from exp_err
                 try:
                     cand_gen,_=co.objects.metadata(unknown_name,end)
                 except ApiError as meta_err:
                     if meta_err.status==404 and meta_err.structured and meta_err.reasons==('notFound',):
                         ambiguous_create=False
                         raise err
-                    raise
-                found_bytes=co.objects.read(unknown_name,cand_gen,end)
+                    ambiguous_create=False
+                    raise UnresolvedCleanupError('sweep probe metadata readback failed after uncertain upload',{
+                        'object_name':unknown_name,
+                        'owned_generation':None,
+                        'ownership_confirmed':False,
+                        'cleanup_status':'unresolved_readback',
+                    }) from meta_err
+                except Stop as meta_err:
+                    ambiguous_create=False
+                    expired=False
+                    try:clock.remaining(end)
+                    except Stop:expired=True
+                    raise UnresolvedCleanupError('sweep probe metadata readback unavailable',{
+                        'object_name':unknown_name,
+                        'owned_generation':None,
+                        'ownership_confirmed':False,
+                        'cleanup_status':'unresolved_expired' if expired else 'unresolved_readback',
+                    }) from meta_err
+                try:
+                    found_bytes=co.objects.read(unknown_name,cand_gen,end)
+                except Stop as read_err:
+                    ambiguous_create=False
+                    expired=False
+                    try:clock.remaining(end)
+                    except Stop:expired=True
+                    raise UnresolvedCleanupError('sweep probe ownership readback unavailable',{
+                        'object_name':unknown_name,
+                        'owned_generation':None,
+                        'ownership_confirmed':False,
+                        'cleanup_status':'unresolved_expired' if expired else 'unresolved_readback',
+                    }) from read_err
                 if found_bytes!=probe_payload or hashlib.sha256(found_bytes).hexdigest()!=probe_sha:
                     ambiguous_create=False
                     raise Stop('unknown probe ownership mismatch')
                 owned_gen=cand_gen
                 if isinstance(err,Ambiguous):
                     reconciled_unknown_create=True
+                elif isinstance(err,ApiError):
+                    # Proven-owned probe applied despite uncertain HTTP 5xx/timeout: abort drill; finally cleans up owned_gen.
+                    raise Stop('unknown probe create uncertain HTTP failure') from err
                 else:
                     # Proven-owned probe created despite malformed response: abort drill; finally cleans up owned_gen.
                     raise Stop('unknown probe create response invalid') from err

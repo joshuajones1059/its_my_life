@@ -24,6 +24,9 @@ class PartialRecoveryError(Ambiguous):
         super().__init__(message)
         self.checkpoint=dict(checkpoint)
 
+def _uncertain_http(err:ApiError)->bool:
+    return err.status in (408,499) or 500<=err.status<600
+
 @dataclass(frozen=True)
 class RecoveryAuthorization:
     project:str
@@ -216,12 +219,12 @@ def copy_cache_to_new_epoch(objects,*,auth:RecoveryAuthorization,old_bytes:bytes
     reconciled=False
     try:
         new_gen=objects.create(target,old_bytes,bound_cutoff)
-    except ApiError:
-        # Definitive HTTP rejection from GCS (e.g., 412/403): no new object created by this call.
-        raise
-    except (Ambiguous,Stop) as err:
-        # Transport ambiguity OR expiry/parse failure while consuming response: POST may have applied on GCS.
-        # No blind upload retry: reconcile exact reserved name via read-only metadata.
+    except (ApiError,Ambiguous,Stop) as err:
+        if isinstance(err,ApiError) and not _uncertain_http(err):
+            # Definitive HTTP rejection from GCS (e.g., 412/403): no new object created by this call.
+            raise
+        # Transport ambiguity, uncertain HTTP 5xx/timeout, or expiry/parse failure while consuming response:
+        # POST may have applied on GCS. No blind upload retry: reconcile exact reserved name via read-only metadata.
         try:
             new_gen,_=objects.metadata(target,bound_cutoff)
         except ApiError as meta_err:
