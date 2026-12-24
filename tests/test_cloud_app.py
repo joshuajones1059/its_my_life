@@ -161,6 +161,21 @@ class Browser(unittest.TestCase):
             self.lab.loop.set(fixture.RUN,bad)
             self.assertEqual(self.day().status_code,503)
             self.assertEqual(self.put().status_code,503)
+    def test_corrupted_same_version_transient_status_rejected(self):
+        self.assertEqual(self.refresh().status_code,200)
+        self.lab.t+=5;self.lab.m+=5
+        self.lab._post_503_once()
+        self.assertEqual(self.lab.co.refresh(),'AUTHORIZED')
+        transient=asdict(self.lab.state())
+        self.assertEqual(transient['control']['highest'],transient['control']['accepted_version'])
+        self.assertEqual(transient['control']['classification'],'TRANSIENT')
+        self.assertEqual(transient['control']['content_status'],'REJECTED')
+        self.assertEqual(self.day().status_code,200)
+        for status in ('ACCEPTED','METADATA_ONLY'):
+            bad=json.loads(json.dumps(transient));bad['control']['content_status']=status
+            self.lab.loop.set(fixture.RUN,bad)
+            self.assertEqual(self.day().status_code,503)
+            self.assertEqual(self.put().status_code,503)
     def test_asgi_chunked_body_limit_and_header_hygiene(self):
         import asyncio
         self.assertEqual(self.refresh().status_code,200)
