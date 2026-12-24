@@ -1,18 +1,26 @@
 """Offline verification of the separate administrator F06/F07 fault and sweep harness."""
 from dataclasses import replace
 import json,unittest,grpc,requests
+from google.api_core import exceptions as api_exc
 from google.cloud.firestore_v1.services.firestore import FirestoreClient
 from google.cloud.firestore_v1.services.firestore.transports.grpc import FirestoreGrpcTransport
 import test_cloud_integration as fixture
 from pulse_atlas.cloud.admin_harness import (
     AmbiguousCommitInterceptor,
+    CommitDelayInterceptor,
+    DownstreamCommitObserver,
+    InsufficientBudgetError,
     UnresolvedCleanupError,
+    build_f07_admin_clients,
+    _build_f07_loopback_clients,
+    verify_admin_credentials,
     verify_harness_scope,
     run_sweep_drill,
     run_lost_upload_ack_drill,
     run_ambiguous_commit_drill,
     run_dispatch_cutoff_drill,
     run_authority_change_drill,
+    run_f07_drill_sequence,
 )
 from pulse_atlas.cloud.migration import opaque
 from pulse_atlas.cloud.pins import Pins,Mutation
@@ -568,30 +576,330 @@ class AdminHarness(unittest.TestCase):
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         s=self.lab.state()
         lab=self.lab
-        class Delay(grpc.UnaryUnaryClientInterceptor):
-            def intercept_unary_unary(self,continuation,details,request):
-                if details.method.endswith('/Commit'):
-                    lab.t+=10.5;lab.m+=10.5
-                return continuation(details,request)
+        def adv(sec):
+            lab.t+=sec;lab.m+=sec
         channel=grpc.insecure_channel(lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
         lab.loop.channels.append(channel)
-        client=FirestoreClient(transport=FirestoreGrpcTransport(channel=grpc.intercept_channel(channel,Delay(),DispatchGuard())))
-        store=Firestore(client,lab.clock,fixture.RUN,fixture.FILE,fixture.EPOCH,fixture.GEN)
-        pins=Pins(store)
-        m=Mutation(self.meter,'2026-01-01T00:00:00+00:00','Cooking','synthetic',0,'a'*32,fixture.EPOCH,False)
-        res=run_dispatch_cutoff_drill(store,pins,auth=self.auth,state=s,mutation=m,cutoff=lab.t+12,eligible=True)
-        self.assertTrue(res['blocked'])
-        self.assertEqual(res['reason'],'pin dispatch cutoff')
-        self.assertTrue(res['receipt_absent'])
-        self.assertTrue(res['day_unchanged'])
-        self.assertTrue(res['state_unchanged'])
-        bad_epoch=replace(m,operation='c'*32,epoch='9'*32)
+        with _build_f07_loopback_clients(
+            auth=self.auth,clock=lab.clock,base_channel=channel,
+            verified_principal=self.auth.admin_harness_email,sleep_fn=adv,
+        ) as ctx:
+            m=Mutation(self.meter,'2026-01-01T00:00:00+00:00','Cooking','synthetic',0,'a'*32,fixture.EPOCH,False)
+            res=run_dispatch_cutoff_drill(
+                ctx.store,ctx.pins,auth=self.auth,state=s,mutation=m,cutoff=int(lab.t)+8,
+                delay_interceptor=ctx.delay_interceptor,downstream_observer=ctx.downstream_observer,eligible=True,
+            )
+            self.assertTrue(res['blocked'])
+            self.assertEqual(res['reason'],'pin dispatch cutoff')
+            self.assertEqual(res['delay_fired'],1)
+            self.assertEqual(res['downstream_commits'],0)
+            self.assertTrue(res['rolled_back'])
+            self.assertEqual(res['drained_seconds'],0.0)
+            self.assertTrue(res['receipt_absent'])
+            self.assertTrue(res['day_unchanged'])
+            self.assertTrue(res['state_unchanged'])
+            self.assertEqual(lab.loop.tx,{})
+            bad_epoch=replace(m,operation='c'*32,epoch='9'*32)
+            with self.assertRaises(Stop):
+                run_dispatch_cutoff_drill(
+                    ctx.store,ctx.pins,auth=self.auth,state=s,mutation=bad_epoch,cutoff=int(lab.t)+8,
+                    delay_interceptor=ctx.delay_interceptor,downstream_observer=ctx.downstream_observer,eligible=True,
+                )
+            # Unwired interceptors on an ordinary store client MUST fail before calling pins.mutate (zero commits).
+            unwired_delay=CommitDelayInterceptor(sleep_fn=adv)
+            unwired_obs=DownstreamCommitObserver()
+            commits_before=len(lab.loop.calls)
+            with self.assertRaises(Stop):
+                run_dispatch_cutoff_drill(
+                    self.lab.store,Pins(self.lab.store),auth=self.auth,state=s,mutation=replace(m,operation='d'*32),
+                    cutoff=int(lab.t)+8,delay_interceptor=unwired_delay,downstream_observer=unwired_obs,eligible=True,
+                )
+            self.assertEqual(len(lab.loop.calls),commits_before)
+        # Broken/no-op sleep fails closed BEFORE forwarding to DispatchGuard / wire (zero downstream commits, tx rolled back).
+        channel2=grpc.insecure_channel(lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
+        lab.loop.channels.append(channel2)
+        with _build_f07_loopback_clients(
+            auth=self.auth,clock=lab.clock,base_channel=channel2,
+            verified_principal=self.auth.admin_harness_email,sleep_fn=lambda _s:None,
+        ) as bad_ctx:
+            commits_before=len(lab.loop.calls)
+            with self.assertRaises(Stop):
+                run_dispatch_cutoff_drill(
+                    bad_ctx.store,bad_ctx.pins,auth=self.auth,state=s,mutation=replace(m,operation='f'*32),
+                    cutoff=int(lab.t)+8,delay_interceptor=bad_ctx.delay_interceptor,
+                    downstream_observer=bad_ctx.downstream_observer,eligible=True,
+                )
+            self.assertEqual(bad_ctx.downstream_observer.downstream_commits,0)
+            self.assertEqual(len(lab.loop.calls),commits_before)
+            self.assertEqual(lab.loop.tx,{})
+    def test_f07_live_runner_rehearsal_sequence_rollback_and_drain_fallback(self):
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        lab=self.lab
+        def adv(sec):
+            lab.t+=sec;lab.m+=sec
+        drains=[]
+        channel=grpc.insecure_channel(lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
+        lab.loop.channels.append(channel)
+        with _build_f07_loopback_clients(
+            auth=self.auth,clock=lab.clock,base_channel=channel,
+            verified_principal=self.auth.admin_harness_email,sleep_fn=adv,
+        ) as ctx:
+            report=run_f07_drill_sequence(
+                ctx,auth=self.auth,meter=self.meter,anchor_utc='2026-01-01T00:00:00+00:00',
+                drain_sleep=lambda s:drains.append(s),
+            )
+            self.assertEqual(report['status'],'PASS')
+            self.assertEqual(report['verified_principal'],self.auth.admin_harness_email)
+            self.assertEqual(report['authority_change']['reason'],'authority changed')
+            self.assertEqual(report['ambiguous_after']['downstream_commits'],1)
+            self.assertTrue(report['ambiguous_after']['state_matches_new'])
+            self.assertEqual(report['ambiguous_before']['downstream_commits'],0)
+            self.assertTrue(report['ambiguous_before']['rolled_back'])
+            self.assertEqual(report['ambiguous_before']['drained_seconds'],0.0)
+            self.assertTrue(report['ambiguous_before']['state_matches_old'])
+            self.assertEqual(report['dispatch_cutoff']['reason'],'pin dispatch cutoff')
+            self.assertEqual(report['dispatch_cutoff']['delay_fired'],1)
+            self.assertEqual(report['dispatch_cutoff']['downstream_commits'],0)
+            self.assertTrue(report['dispatch_cutoff']['rolled_back'])
+            self.assertEqual(report['dispatch_cutoff']['drained_seconds'],0.0)
+            self.assertEqual(drains,[])
+            self.assertEqual(lab.loop.tx,{})
+            # Verify fallback 65s drain when explicit Rollback fails (no blind write retry).
+            orig_rb=ctx.store.client.rollback
+            def fail_rb(**_kw):
+                raise api_exc.ServiceUnavailable('simulated rollback failure')
+            ctx.store.client.rollback=fail_rb
+            try:
+                s_now=ctx.store.read(fixture.NOW+600)[0]
+                s_next=replace(s_now,serial=s_now.serial+1)
+                before_res=run_ambiguous_commit_drill(
+                    ctx.store,auth=self.auth,old_state=s_now,new_state=s_next,cutoff=fixture.NOW+600,
+                    interceptor=ctx.ambiguous_interceptor,mode='before',
+                    downstream_observer=ctx.downstream_observer,
+                    drain_sleep=lambda s:drains.append(s),drain_seconds=65.0,
+                )
+                self.assertFalse(before_res['rolled_back'])
+                self.assertEqual(before_res['drained_seconds'],65.0)
+                self.assertEqual(before_res['downstream_commits'],0)
+                self.assertEqual(drains,[65.0])
+            finally:
+                ctx.store.client.rollback=orig_rb
+            # Hard reserve floor cannot be lowered to 30 or 120 when two 65s drains + cutoff + margin require 158s.
+            for bad_min in (30,120):
+                with self.assertRaises(Stop):
+                    run_f07_drill_sequence(
+                        ctx,auth=self.auth,meter=self.meter,anchor_utc='2026-01-01T00:00:00+00:00',
+                        min_lease_remaining=bad_min,
+                    )
+            with self.assertRaises(Stop):
+                run_f07_drill_sequence(
+                    ctx,auth=self.auth,meter=self.meter,anchor_utc='2026-01-01T00:00:00+00:00',
+                    drain_seconds=10.0,
+                )
+            # Tight auth/permit expiry triggers BLOCKED even when lease is still fresh.
+            tight_auth=replace(self.auth,expires=int(lab.t)+140)
+            commits_before=len(lab.loop.calls)
+            with self.assertRaises(InsufficientBudgetError) as ctx_tight:
+                run_f07_drill_sequence(ctx,auth=tight_auth,meter=self.meter,anchor_utc='2026-01-01T00:00:00+00:00')
+            self.assertEqual(ctx_tight.exception.status,'BLOCKED')
+            self.assertEqual(ctx_tight.exception.report['status'],'BLOCKED')
+            self.assertEqual(ctx_tight.exception.report['stage'],'authority_change')
+            self.assertEqual(len(lab.loop.calls),commits_before)
+            # Mid-sequence budget recheck blocks before Stage 2 when clock advances after Stage 1.
+            orig_update=ctx.store.update
+            def slow_first_update(old,new,cutoff):
+                ok=orig_update(old,new,cutoff)
+                lab.t+=150;lab.m+=150
+                return ok
+            ctx.store.update=slow_first_update
+            try:
+                with self.assertRaises(InsufficientBudgetError) as ctx_mid:
+                    run_f07_drill_sequence(ctx,auth=self.auth,meter=self.meter,anchor_utc='2026-01-01T00:00:00+00:00')
+                self.assertEqual(ctx_mid.exception.status,'BLOCKED')
+                self.assertEqual(ctx_mid.exception.report['stage'],'ambiguous_after')
+                self.assertIn('authority_change',ctx_mid.exception.report['completed'])
+                self.assertNotIn('ambiguous_after',ctx_mid.exception.report['completed'])
+            finally:
+                ctx.store.update=orig_update
+            # Fallback drain refuses to sleep past permit/auth expiry and reports BLOCKED.
+            drains.clear()
+            short_drain_auth=replace(self.auth,expires=int(lab.t)+50)
+            ctx.store.client.rollback=fail_rb
+            try:
+                s_now=ctx.store.read(int(lab.t)+50)[0]
+                s_next=replace(s_now,serial=s_now.serial+1)
+                with self.assertRaises(InsufficientBudgetError) as ctx_drain:
+                    run_ambiguous_commit_drill(
+                        ctx.store,auth=short_drain_auth,old_state=s_now,new_state=s_next,cutoff=int(lab.t)+50,
+                        interceptor=ctx.ambiguous_interceptor,mode='before',
+                        downstream_observer=ctx.downstream_observer,
+                        drain_sleep=lambda s:drains.append(s),drain_seconds=65.0,
+                    )
+                self.assertEqual(ctx_drain.exception.status,'BLOCKED')
+                self.assertEqual(ctx_drain.exception.report['stage'],'lock_drain')
+                self.assertEqual(drains,[])
+            finally:
+                ctx.store.client.rollback=orig_rb
+    def test_build_f07_admin_clients_verifies_admin_principal_and_isolates_loopback(self):
+        from unittest import mock
+        # Production builder does not accept insecure base_channel or caller principal_verifier override.
+        with self.assertRaises(TypeError):
+            build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=object(),base_channel=object())
+        with self.assertRaises(TypeError):
+            build_f07_admin_clients(
+                auth=self.auth,clock=self.lab.clock,credentials=object(),
+                principal_verifier=lambda _c:self.auth.admin_harness_email,
+            )
+        with self.assertRaises(TypeError):
+            verify_admin_credentials(
+                self.auth,object(),clock=self.lab.clock,
+                principal_verifier=lambda _c:self.auth.admin_harness_email,
+            )
+        # No implicit ADC fallback.
         with self.assertRaises(Stop):
-            run_dispatch_cutoff_drill(self.lab.store,Pins(self.lab.store),auth=self.auth,state=s,mutation=bad_epoch,cutoff=lab.t+12,eligible=True)
-        no_delay_m=replace(m,operation='d'*32)
-        self.lab.loop.fault='before'
+            build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=None)
+        fake_channel=grpc.insecure_channel(self.lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
+        self.lab.loop.channels.append(fake_channel)
+        class FakeCreds:
+            def __init__(self,token='tok-admin',sa_email=None,valid=True,on_refresh=None):
+                self.valid=valid;self.token=token;self.service_account_email=sa_email
+                self.refresh_calls=0;self._on_refresh=on_refresh
+            def refresh(self,req):
+                self.refresh_calls+=1
+                if self._on_refresh:self._on_refresh(req)
+                self.valid=True;self.token='tok-refreshed'
+        class FakeResp:
+            def __init__(self,code,payload):
+                self.status_code=code;self._payload=payload
+            def json(self):
+                return self._payload
+        # Runtime, reader, or mismatched principals from tokeninfo MUST be rejected BEFORE opening a TLS channel.
+        for bad_email in (self.auth.runtime_email,self.auth.reader_email,'other-admin@example.com',''):
+            with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',return_value=FakeResp(200,{'email':bad_email,'email_verified':'true'})):
+                with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
+                    with self.assertRaises(Stop):
+                        build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=FakeCreds())
+                    self.assertEqual(m_tls.call_count,0)
+        # Isolated loopback helper also rejects runtime/mismatched principals.
+        for bad_email in (self.auth.runtime_email,self.auth.reader_email,'other@example.com'):
+            with self.assertRaises(Stop):
+                _build_f07_loopback_clients(
+                    auth=self.auth,clock=self.lab.clock,base_channel=fake_channel,verified_principal=bad_email,
+                )
+        # Default tokeninfo verifier rejects unverified email and mismatched service_account_email before opening channel.
+        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',return_value=FakeResp(200,{'email':self.auth.admin_harness_email,'email_verified':False})):
+            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
+                with self.assertRaises(Stop):
+                    build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=FakeCreds())
+                self.assertEqual(m_tls.call_count,0)
+        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',return_value=FakeResp(200,{'email':self.auth.admin_harness_email,'email_verified':'true'})):
+            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
+                with self.assertRaises(Stop):
+                    build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=FakeCreds(sa_email=self.auth.runtime_email))
+                self.assertEqual(m_tls.call_count,0)
+        # Expired authorization blocks BEFORE credential refresh, tokeninfo GET, or TLS channel (zero calls).
+        expired_auth=replace(self.auth,expires=int(self.lab.t)+1)
+        exp_creds=FakeCreds(token=None,valid=False)
+        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get') as m_get:
+            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
+                with self.assertRaises(Stop):
+                    build_f07_admin_clients(auth=expired_auth,clock=self.lab.clock,credentials=exp_creds)
+                self.assertEqual(exp_creds.refresh_calls,0)
+                self.assertEqual(m_get.call_count,0)
+                self.assertEqual(m_tls.call_count,0)
+        # Expiry occurring during credential refresh blocks BEFORE tokeninfo GET or TLS channel.
+        short_auth=replace(self.auth,expires=int(self.lab.t)+6)
+        def slow_refresh(_req):
+            self.lab.t+=5;self.lab.m+=5
+        slow_creds=FakeCreds(token=None,valid=False,on_refresh=slow_refresh)
+        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get') as m_get:
+            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
+                with self.assertRaises(Stop):
+                    build_f07_admin_clients(auth=short_auth,clock=self.lab.clock,credentials=slow_creds)
+                self.assertEqual(slow_creds.refresh_calls,1)
+                self.assertEqual(m_get.call_count,0)
+                self.assertEqual(m_tls.call_count,0)
+        # Expiry occurring during tokeninfo GET blocks BEFORE opening TLS channel (no false principal receipt).
+        short_auth2=replace(self.auth,expires=int(self.lab.t)+6)
+        def slow_tokeninfo(*_a,**_kw):
+            self.lab.t+=5;self.lab.m+=5
+            return FakeResp(200,{'email':self.auth.admin_harness_email,'email_verified':'true'})
+        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',side_effect=slow_tokeninfo) as m_get:
+            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
+                with self.assertRaises(Stop):
+                    build_f07_admin_clients(auth=short_auth2,clock=self.lab.clock,credentials=FakeCreds())
+                self.assertEqual(m_get.call_count,1)
+                self.assertEqual(m_tls.call_count,0)
+        # Valid tokeninfo matching auth.admin_harness_email uses bounded timeout and opens TLS channel.
+        bounded_auth=replace(self.auth,expires=int(self.lab.t)+7)
+        fake_channel2=grpc.insecure_channel(self.lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
+        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',return_value=FakeResp(200,{'email':self.auth.admin_harness_email,'email_verified':'true'})) as m_get:
+            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel',return_value=fake_channel2) as m_tls:
+                with build_f07_admin_clients(auth=bounded_auth,clock=self.lab.clock,credentials=FakeCreds()) as ctx:
+                    self.assertEqual(m_get.call_count,1)
+                    to=m_get.call_args.kwargs['timeout']
+                    self.assertEqual(to[0],to[1])
+                    self.assertLessEqual(to[0],5.0)
+                    self.assertEqual(m_tls.call_count,1)
+                    args,kwargs=m_tls.call_args
+                    self.assertEqual(args[2],'firestore.googleapis.com:443')
+                    self.assertEqual(kwargs['options'],[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
+                    self.assertEqual(ctx.verified_principal,self.auth.admin_harness_email)
+                    self.assertIs(ctx.delay_interceptor.attached_channel,ctx.store.client.transport.grpc_channel)
+                    self.assertIs(ctx.ambiguous_interceptor.attached_channel,ctx.store.client.transport.grpc_channel)
+                    self.assertIs(ctx.downstream_observer.attached_channel,ctx.store.client.transport.grpc_channel)
+    def test_f06_strict_sweep_rejects_empty_retired_and_surviving_archived_retired_generation(self):
+        # 1. Single initial snapshot (empty retired, no previous) MUST be rejected before injecting any probe.
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        objs_before=dict(self.lab.session.objects)
         with self.assertRaises(Stop):
-            run_dispatch_cutoff_drill(self.lab.store,Pins(self.lab.store),auth=self.auth,state=s,mutation=no_delay_m,cutoff=lab.t+12,eligible=True)
+            run_sweep_drill(self.lab.co,auth=self.auth,require_clean_inventory=True)
+        self.assertEqual(self.lab.session.objects,objs_before)
+        # 2. Two snapshots (previous present, retired still empty) MUST also be rejected before any probe.
+        self.lab.session.ver=2
+        self.lab.session.data=fixture.DATA.replace(b'0.023',b'0.031').replace(b'00:16:00',b'00:18:00')
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        objs_before2=dict(self.lab.session.objects)
+        with self.assertRaises(Stop):
+            run_sweep_drill(self.lab.co,auth=self.auth,require_clean_inventory=True)
+        self.assertEqual(self.lab.session.objects,objs_before2)
+        # 3. Third snapshot produces current=g3, previous=g2, retired=(g1,).
+        self.lab.session.ver=3
+        self.lab.session.data=fixture.DATA.replace(b'0.023',b'0.032').replace(b'00:16:00',b'00:19:00')
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        s=self.lab.state()
+        retired_name=s.retired[0]
+        retired_gen,retired_bytes=self.lab.session.objects[retired_name]
+        # Stray unexpected object before sweep is rejected.
+        stray=f'{s.run}/{s.control.epoch}/{s.seq+50}'
+        self.lab.session.objects[stray]=(99,b'{"stray":true}')
+        with self.assertRaises(Stop):
+            run_sweep_drill(self.lab.co,auth=self.auth,require_clean_inventory=True)
+        del self.lab.session.objects[stray]
+        # 4. Surviving archived/noncurrent retired generation (unversioned 404, generation-pinned 200) MUST fail F06.
+        orig_req=self.lab.session.request
+        def archived_retired_gen(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='GET' and retired_name.rsplit('/',1)[1] in url and p.get('generation')==str(retired_gen):
+                if retired_name not in self.lab.session.objects:
+                    return fixture.Resp(200,json.dumps({'name':retired_name,'generation':str(retired_gen),'size':str(len(retired_bytes)),'contentType':'application/json'}).encode())
+            return orig_req(method,url,**kw)
+        self.lab.session.request=archived_retired_gen
+        try:
+            with self.assertRaises(Stop):
+                run_sweep_drill(self.lab.co,auth=self.auth,require_clean_inventory=True)
+        finally:
+            self.lab.session.request=orig_req
+        # Re-establish a clean 3-snapshot state with retired object and verify strict F06 PASS.
+        self.lab.session.ver=4
+        self.lab.session.data=fixture.DATA.replace(b'0.023',b'0.033').replace(b'00:16:00',b'00:20:00')
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        res=run_sweep_drill(self.lab.co,auth=self.auth,require_clean_inventory=True)
+        self.assertTrue(res['final_inventory_verified'])
+        self.assertEqual(res['retired_generations_verified'],1)
+        self.assertEqual(res['removed'],1)
+        self.assertEqual(res['second_removed'],0)
+        self.assertEqual(len(self.lab.session.objects),2)
     def test_authority_change_drill_verifies_specific_reason_and_rejects_false_positives(self):
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         s0=self.lab.state()
