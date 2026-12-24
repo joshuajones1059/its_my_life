@@ -1,6 +1,6 @@
 """Offline verification of the separate administrator F06/F07 fault and sweep harness."""
 from dataclasses import replace
-import unittest,grpc,requests
+import json,unittest,grpc,requests
 from google.cloud.firestore_v1.services.firestore import FirestoreClient
 from google.cloud.firestore_v1.services.firestore.transports.grpc import FirestoreGrpcTransport
 import test_cloud_integration as fixture
@@ -278,6 +278,192 @@ class AdminHarness(unittest.TestCase):
         finally:
             self.lab.session.request=orig_req
         self.assertEqual(post_exp_calls['n'],0)
+    def test_sweep_drill_cleanup_reconciles_uncertain_delete_and_verification_503(self):
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        s=self.lab.state()
+        target=f'{s.run}/{s.control.epoch}/{s.seq+100}'
+        orig_req=self.lab.session.request
+        # 1. Applied POST -> 503 -> ownership verified -> applied DELETE -> 503 -> reconciled absent, original failure preserved.
+        dels={'n':0}
+        def post_503_and_applied_delete_503(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==target:
+                orig_req(method,url,**kw)
+                return fixture.Session.err(503,'backendError')
+            if method=='DELETE' and '%2F101' in url:
+                dels['n']+=1
+                orig_req(method,url,**kw)
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=post_503_and_applied_delete_503
+        try:
+            with self.assertRaises(Stop) as ctx1:
+                run_sweep_drill(self.lab.co,auth=self.auth)
+            self.assertEqual(ctx1.exception.args,('unknown probe create uncertain HTTP failure',))
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(dels['n'],1)
+        self.assertNotIn(target,self.lab.session.objects)
+        # 2. Applied POST -> 503 -> ownership verified -> rejected DELETE -> 503 -> UnresolvedCleanupError(still_present).
+        dels['n']=0
+        def post_503_and_rejected_delete_503(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==target:
+                orig_req(method,url,**kw)
+                return fixture.Session.err(503,'backendError')
+            if method=='DELETE' and '%2F101' in url:
+                dels['n']+=1
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=post_503_and_rejected_delete_503
+        try:
+            with self.assertRaises(UnresolvedCleanupError) as ctx2:
+                run_sweep_drill(self.lab.co,auth=self.auth)
+            cp2=ctx2.exception.checkpoint
+            self.assertEqual(cp2['cleanup_status'],'still_present')
+            self.assertTrue(cp2['ownership_confirmed'])
+            self.assertEqual(cp2['owned_generation'],cp2['observed_generation'])
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(dels['n'],1)
+        self.assertIn(target,self.lab.session.objects)
+        del self.lab.session.objects[target]
+        # 3. Applied POST -> 503 -> successful DELETE -> verification GET 503 -> UnresolvedCleanupError(unresolved_verification).
+        dels['n']=0;deleted={'yes':False}
+        def post_503_delete_ok_verify_503(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==target:
+                orig_req(method,url,**kw)
+                return fixture.Session.err(503,'backendError')
+            if method=='DELETE' and '%2F101' in url:
+                dels['n']+=1;deleted['yes']=True
+                return orig_req(method,url,**kw)
+            if method=='GET' and '%2F101' in url and deleted['yes']:
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=post_503_delete_ok_verify_503
+        try:
+            with self.assertRaises(UnresolvedCleanupError) as ctx3:
+                run_sweep_drill(self.lab.co,auth=self.auth)
+            cp3=ctx3.exception.checkpoint
+            self.assertEqual(cp3['cleanup_status'],'unresolved_verification')
+            self.assertTrue(cp3['ownership_confirmed'])
+            self.assertIsInstance(cp3['owned_generation'],int)
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(dels['n'],1)
+        self.assertNotIn(target,self.lab.session.objects)
+        # 4. Authorization expiry during cleanup reconciliation -> UnresolvedCleanupError(unresolved_expired), zero post-expiry calls.
+        short_auth=replace(self.auth,expires=self.lab.t+5)
+        dels['n']=0;post_exp={'n':0};expired={'yes':False}
+        def expire_after_delete_503(method,url,**kw):
+            p=kw.get('params') or {}
+            if expired['yes']:post_exp['n']+=1
+            if method=='POST' and p.get('name')==target:
+                orig_req(method,url,**kw)
+                return fixture.Session.err(503,'backendError')
+            if method=='DELETE' and '%2F101' in url:
+                dels['n']+=1
+                orig_req(method,url,**kw)
+                self.lab.t+=6;self.lab.m+=6;expired['yes']=True
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=expire_after_delete_503
+        try:
+            with self.assertRaises(UnresolvedCleanupError) as ctx4:
+                run_sweep_drill(self.lab.co,auth=short_auth)
+            cp4=ctx4.exception.checkpoint
+            self.assertEqual(cp4['cleanup_status'],'unresolved_expired')
+            self.assertTrue(cp4['ownership_confirmed'])
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(dels['n'],1)
+        self.assertEqual(post_exp['n'],0)
+        # 5. Foreign replacement generation during reconciliation -> owned_gen confirmed 404/notFound, foreign object untouched, single DELETE.
+        dels['n']=0;deleted_gens=[];foreign_holder={}
+        def foreign_replacement_after_delete(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==target:
+                orig_req(method,url,**kw)
+                return fixture.Session.err(503,'backendError')
+            if method=='DELETE' and '%2F101' in url:
+                dels['n']+=1
+                deleted_gens.append(p.get('generation'))
+                orig_req(method,url,**kw)
+                # Foreign writer creates a new generation at the same name immediately after owned_gen was deleted.
+                self.lab.session.seq+=1
+                fg=self.lab.session.seq;fb=b'{"foreign":"replacement"}'
+                self.lab.session.objects[target]=(fg,fb)
+                foreign_holder['pair']=(fg,fb)
+                return fixture.Session.err(503,'backendError')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=foreign_replacement_after_delete
+        try:
+            with self.assertRaises(Stop) as ctx5:
+                run_sweep_drill(self.lab.co,auth=self.auth)
+            self.assertEqual(ctx5.exception.args,('unknown probe create uncertain HTTP failure',))
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(dels['n'],1)
+        self.assertNotEqual(deleted_gens[0],str(foreign_holder['pair'][0]))
+        self.assertEqual(self.lab.session.objects.get(target),foreign_holder['pair'])
+        del self.lab.session.objects[target]
+        # 6. Foreign replacement where owned_gen metadata still responds 200 -> UnresolvedCleanupError(still_present), foreign untouched.
+        dels['n']=0;deleted_gens.clear();foreign_holder.clear();owned_holder={}
+        def foreign_replacement_with_archived_owned_gen(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==target:
+                orig_req(method,url,**kw)
+                owned_holder['pair']=self.lab.session.objects[target]
+                return fixture.Session.err(503,'backendError')
+            if method=='DELETE' and '%2F101' in url:
+                dels['n']+=1
+                deleted_gens.append(p.get('generation'))
+                orig_req(method,url,**kw)
+                self.lab.session.seq+=1
+                fg=self.lab.session.seq;fb=b'{"foreign":"replacement2"}'
+                self.lab.session.objects[target]=(fg,fb)
+                foreign_holder['pair']=(fg,fb)
+                return fixture.Session.err(503,'backendError')
+            if method=='GET' and '%2F101' in url and p.get('generation')==str(owned_holder.get('pair',(None,))[0]) and 'pair' in foreign_holder:
+                og,ob=owned_holder['pair']
+                return fixture.Resp(200,json.dumps({'name':target,'generation':str(og),'size':str(len(ob)),'contentType':'application/json'}).encode())
+            return orig_req(method,url,**kw)
+        self.lab.session.request=foreign_replacement_with_archived_owned_gen
+        try:
+            with self.assertRaises(UnresolvedCleanupError) as ctx6:
+                run_sweep_drill(self.lab.co,auth=self.auth)
+            cp6=ctx6.exception.checkpoint
+            self.assertEqual(cp6['cleanup_status'],'still_present')
+            self.assertEqual(cp6['owned_generation'],owned_holder['pair'][0])
+            self.assertEqual(cp6['observed_generation'],foreign_holder['pair'][0])
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(dels['n'],1)
+        self.assertNotEqual(deleted_gens[0],str(foreign_holder['pair'][0]))
+        self.assertEqual(self.lab.session.objects.get(target),foreign_holder['pair'])
+        del self.lab.session.objects[target]
+        # 7. Unstructured 404 during verification GET is NOT treated as confirmed absence -> UnresolvedCleanupError(unresolved_verification).
+        dels['n']=0;deleted={'yes':False}
+        def unstructured_404_verify(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==target:
+                orig_req(method,url,**kw)
+                return fixture.Session.err(503,'backendError')
+            if method=='DELETE' and '%2F101' in url:
+                dels['n']+=1;deleted['yes']=True
+                return orig_req(method,url,**kw)
+            if method=='GET' and '%2F101' in url and deleted['yes']:
+                return fixture.Resp(404,b'<html>proxy 404</html>')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=unstructured_404_verify
+        try:
+            with self.assertRaises(UnresolvedCleanupError) as ctx7:
+                run_sweep_drill(self.lab.co,auth=self.auth)
+            self.assertEqual(ctx7.exception.checkpoint['cleanup_status'],'unresolved_verification')
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(dels['n'],1)
     def test_no_duplicate_test_methods_in_cloud_suites(self):
         import ast
         from pathlib import Path
