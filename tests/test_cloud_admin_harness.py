@@ -9,8 +9,11 @@ from pulse_atlas.cloud.admin_harness import (
     AmbiguousCommitInterceptor,
     CommitDelayInterceptor,
     DownstreamCommitObserver,
+    InsufficientBudgetError,
     UnresolvedCleanupError,
     build_f07_admin_clients,
+    _build_f07_loopback_clients,
+    verify_admin_credentials,
     verify_harness_scope,
     run_sweep_drill,
     run_lost_upload_ack_drill,
@@ -577,7 +580,10 @@ class AdminHarness(unittest.TestCase):
             lab.t+=sec;lab.m+=sec
         channel=grpc.insecure_channel(lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
         lab.loop.channels.append(channel)
-        with build_f07_admin_clients(auth=self.auth,clock=lab.clock,base_channel=channel,sleep_fn=adv) as ctx:
+        with _build_f07_loopback_clients(
+            auth=self.auth,clock=lab.clock,base_channel=channel,
+            verified_principal=self.auth.admin_harness_email,sleep_fn=adv,
+        ) as ctx:
             m=Mutation(self.meter,'2026-01-01T00:00:00+00:00','Cooking','synthetic',0,'a'*32,fixture.EPOCH,False)
             res=run_dispatch_cutoff_drill(
                 ctx.store,ctx.pins,auth=self.auth,state=s,mutation=m,cutoff=int(lab.t)+8,
@@ -612,7 +618,10 @@ class AdminHarness(unittest.TestCase):
         # Broken/no-op sleep fails closed BEFORE forwarding to DispatchGuard / wire (zero downstream commits, tx rolled back).
         channel2=grpc.insecure_channel(lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
         lab.loop.channels.append(channel2)
-        with build_f07_admin_clients(auth=self.auth,clock=lab.clock,base_channel=channel2,sleep_fn=lambda _s:None) as bad_ctx:
+        with _build_f07_loopback_clients(
+            auth=self.auth,clock=lab.clock,base_channel=channel2,
+            verified_principal=self.auth.admin_harness_email,sleep_fn=lambda _s:None,
+        ) as bad_ctx:
             commits_before=len(lab.loop.calls)
             with self.assertRaises(Stop):
                 run_dispatch_cutoff_drill(
@@ -631,11 +640,16 @@ class AdminHarness(unittest.TestCase):
         drains=[]
         channel=grpc.insecure_channel(lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
         lab.loop.channels.append(channel)
-        with build_f07_admin_clients(auth=self.auth,clock=lab.clock,base_channel=channel,sleep_fn=adv) as ctx:
+        with _build_f07_loopback_clients(
+            auth=self.auth,clock=lab.clock,base_channel=channel,
+            verified_principal=self.auth.admin_harness_email,sleep_fn=adv,
+        ) as ctx:
             report=run_f07_drill_sequence(
                 ctx,auth=self.auth,meter=self.meter,anchor_utc='2026-01-01T00:00:00+00:00',
                 drain_sleep=lambda s:drains.append(s),
             )
+            self.assertEqual(report['status'],'PASS')
+            self.assertEqual(report['verified_principal'],self.auth.admin_harness_email)
             self.assertEqual(report['authority_change']['reason'],'authority changed')
             self.assertEqual(report['ambiguous_after']['downstream_commits'],1)
             self.assertTrue(report['ambiguous_after']['state_matches_new'])
@@ -670,39 +684,166 @@ class AdminHarness(unittest.TestCase):
                 self.assertEqual(drains,[65.0])
             finally:
                 ctx.store.client.rollback=orig_rb
-            # Refuse sequence when remaining lease is below minimum (<120s).
-            lab.t+=200;lab.m+=200
+            # Hard reserve floor cannot be lowered to 30 or 120 when two 65s drains + cutoff + margin require 158s.
+            for bad_min in (30,120):
+                with self.assertRaises(Stop):
+                    run_f07_drill_sequence(
+                        ctx,auth=self.auth,meter=self.meter,anchor_utc='2026-01-01T00:00:00+00:00',
+                        min_lease_remaining=bad_min,
+                    )
             with self.assertRaises(Stop):
-                run_f07_drill_sequence(ctx,auth=self.auth,meter=self.meter,anchor_utc='2026-01-01T00:00:00+00:00')
-    def test_build_f07_admin_clients_requires_explicit_tls_credentials_and_clean_sweep_inventory(self):
+                run_f07_drill_sequence(
+                    ctx,auth=self.auth,meter=self.meter,anchor_utc='2026-01-01T00:00:00+00:00',
+                    drain_seconds=10.0,
+                )
+            # Tight auth/permit expiry triggers BLOCKED even when lease is still fresh.
+            tight_auth=replace(self.auth,expires=int(lab.t)+140)
+            commits_before=len(lab.loop.calls)
+            with self.assertRaises(InsufficientBudgetError) as ctx_tight:
+                run_f07_drill_sequence(ctx,auth=tight_auth,meter=self.meter,anchor_utc='2026-01-01T00:00:00+00:00')
+            self.assertEqual(ctx_tight.exception.status,'BLOCKED')
+            self.assertEqual(ctx_tight.exception.report['status'],'BLOCKED')
+            self.assertEqual(ctx_tight.exception.report['stage'],'authority_change')
+            self.assertEqual(len(lab.loop.calls),commits_before)
+            # Mid-sequence budget recheck blocks before Stage 2 when clock advances after Stage 1.
+            orig_update=ctx.store.update
+            def slow_first_update(old,new,cutoff):
+                ok=orig_update(old,new,cutoff)
+                lab.t+=150;lab.m+=150
+                return ok
+            ctx.store.update=slow_first_update
+            try:
+                with self.assertRaises(InsufficientBudgetError) as ctx_mid:
+                    run_f07_drill_sequence(ctx,auth=self.auth,meter=self.meter,anchor_utc='2026-01-01T00:00:00+00:00')
+                self.assertEqual(ctx_mid.exception.status,'BLOCKED')
+                self.assertEqual(ctx_mid.exception.report['stage'],'ambiguous_after')
+                self.assertIn('authority_change',ctx_mid.exception.report['completed'])
+                self.assertNotIn('ambiguous_after',ctx_mid.exception.report['completed'])
+            finally:
+                ctx.store.update=orig_update
+            # Fallback drain refuses to sleep past permit/auth expiry and reports BLOCKED.
+            drains.clear()
+            short_drain_auth=replace(self.auth,expires=int(lab.t)+50)
+            ctx.store.client.rollback=fail_rb
+            try:
+                s_now=ctx.store.read(int(lab.t)+50)[0]
+                s_next=replace(s_now,serial=s_now.serial+1)
+                with self.assertRaises(InsufficientBudgetError) as ctx_drain:
+                    run_ambiguous_commit_drill(
+                        ctx.store,auth=short_drain_auth,old_state=s_now,new_state=s_next,cutoff=int(lab.t)+50,
+                        interceptor=ctx.ambiguous_interceptor,mode='before',
+                        downstream_observer=ctx.downstream_observer,
+                        drain_sleep=lambda s:drains.append(s),drain_seconds=65.0,
+                    )
+                self.assertEqual(ctx_drain.exception.status,'BLOCKED')
+                self.assertEqual(ctx_drain.exception.report['stage'],'lock_drain')
+                self.assertEqual(drains,[])
+            finally:
+                ctx.store.client.rollback=orig_rb
+    def test_build_f07_admin_clients_verifies_admin_principal_and_isolates_loopback(self):
         from unittest import mock
-        # No implicit ADC fallback when base_channel is omitted.
+        # Production builder does not accept insecure base_channel.
+        with self.assertRaises(TypeError):
+            build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=object(),base_channel=object())
+        # No implicit ADC fallback.
         with self.assertRaises(Stop):
             build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=None)
         fake_channel=grpc.insecure_channel(self.lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
-        with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel',return_value=fake_channel) as m_tls:
-            with build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=object()) as ctx:
-                self.assertEqual(m_tls.call_count,1)
-                args,kwargs=m_tls.call_args
-                self.assertEqual(args[2],'firestore.googleapis.com:443')
-                self.assertEqual(kwargs['options'],[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
-                self.assertIs(ctx.delay_interceptor.attached_channel,ctx.store.client.transport.grpc_channel)
-                self.assertIs(ctx.ambiguous_interceptor.attached_channel,ctx.store.client.transport.grpc_channel)
-                self.assertIs(ctx.downstream_observer.attached_channel,ctx.store.client.transport.grpc_channel)
-        # Strict pre/post clean-inventory check in run_sweep_drill.
+        self.lab.loop.channels.append(fake_channel)
+        # Runtime, reader, or mismatched principals MUST be rejected BEFORE opening a TLS channel.
+        for bad_email in (self.auth.runtime_email,self.auth.reader_email,'other-admin@example.com',''):
+            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel') as m_tls:
+                with self.assertRaises(Stop):
+                    build_f07_admin_clients(
+                        auth=self.auth,clock=self.lab.clock,credentials=object(),
+                        principal_verifier=lambda _c,e=bad_email:e,
+                    )
+                self.assertEqual(m_tls.call_count,0)
+        # Isolated loopback helper also rejects runtime/mismatched principals.
+        for bad_email in (self.auth.runtime_email,self.auth.reader_email,'other@example.com'):
+            with self.assertRaises(Stop):
+                _build_f07_loopback_clients(
+                    auth=self.auth,clock=self.lab.clock,base_channel=fake_channel,verified_principal=bad_email,
+                )
+        # Default tokeninfo verifier rejects unverified email and mismatched service_account_email before opening channel.
+        class FakeCreds:
+            def __init__(self,token='tok-admin',sa_email=None):
+                self.valid=True;self.token=token;self.service_account_email=sa_email
+            def refresh(self,_req):
+                self.valid=True
+        class FakeResp:
+            def __init__(self,code,payload):
+                self.status_code=code;self._payload=payload
+            def json(self):
+                return self._payload
+        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',return_value=FakeResp(200,{'email':self.auth.admin_harness_email,'email_verified':False})):
+            with self.assertRaises(Stop):
+                verify_admin_credentials(self.auth,FakeCreds())
+        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',return_value=FakeResp(200,{'email':self.auth.admin_harness_email,'email_verified':'true'})):
+            with self.assertRaises(Stop):
+                verify_admin_credentials(self.auth,FakeCreds(sa_email=self.auth.runtime_email))
+        # Valid tokeninfo matching auth.admin_harness_email opens TLS channel to firestore.googleapis.com:443.
+        fake_channel2=grpc.insecure_channel(self.lab.loop.address,options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
+        with mock.patch('pulse_atlas.cloud.admin_harness.requests.Session.get',return_value=FakeResp(200,{'email':self.auth.admin_harness_email,'email_verified':'true'})):
+            with mock.patch('pulse_atlas.cloud.admin_harness.secure_authorized_channel',return_value=fake_channel2) as m_tls:
+                with build_f07_admin_clients(auth=self.auth,clock=self.lab.clock,credentials=FakeCreds()) as ctx:
+                    self.assertEqual(m_tls.call_count,1)
+                    args,kwargs=m_tls.call_args
+                    self.assertEqual(args[2],'firestore.googleapis.com:443')
+                    self.assertEqual(kwargs['options'],[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)])
+                    self.assertEqual(ctx.verified_principal,self.auth.admin_harness_email)
+                    self.assertIs(ctx.delay_interceptor.attached_channel,ctx.store.client.transport.grpc_channel)
+                    self.assertIs(ctx.ambiguous_interceptor.attached_channel,ctx.store.client.transport.grpc_channel)
+                    self.assertIs(ctx.downstream_observer.attached_channel,ctx.store.client.transport.grpc_channel)
+    def test_f06_strict_sweep_rejects_empty_retired_and_surviving_archived_retired_generation(self):
+        # 1. Single initial snapshot (empty retired, no previous) MUST be rejected before injecting any probe.
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
-        for ver,kwh,minute in ((2,b'0.031',b'18'),(3,b'0.032',b'19')):
-            self.lab.session.ver=ver
-            self.lab.session.data=fixture.DATA.replace(b'0.023',kwh).replace(b'00:16:00',b'00:'+minute+b':00')
-            self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        objs_before=dict(self.lab.session.objects)
+        with self.assertRaises(Stop):
+            run_sweep_drill(self.lab.co,auth=self.auth,require_clean_inventory=True)
+        self.assertEqual(self.lab.session.objects,objs_before)
+        # 2. Two snapshots (previous present, retired still empty) MUST also be rejected before any probe.
+        self.lab.session.ver=2
+        self.lab.session.data=fixture.DATA.replace(b'0.023',b'0.031').replace(b'00:16:00',b'00:18:00')
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        objs_before2=dict(self.lab.session.objects)
+        with self.assertRaises(Stop):
+            run_sweep_drill(self.lab.co,auth=self.auth,require_clean_inventory=True)
+        self.assertEqual(self.lab.session.objects,objs_before2)
+        # 3. Third snapshot produces current=g3, previous=g2, retired=(g1,).
+        self.lab.session.ver=3
+        self.lab.session.data=fixture.DATA.replace(b'0.023',b'0.032').replace(b'00:16:00',b'00:19:00')
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         s=self.lab.state()
+        retired_name=s.retired[0]
+        retired_gen,retired_bytes=self.lab.session.objects[retired_name]
+        # Stray unexpected object before sweep is rejected.
         stray=f'{s.run}/{s.control.epoch}/{s.seq+50}'
         self.lab.session.objects[stray]=(99,b'{"stray":true}')
         with self.assertRaises(Stop):
             run_sweep_drill(self.lab.co,auth=self.auth,require_clean_inventory=True)
         del self.lab.session.objects[stray]
+        # 4. Surviving archived/noncurrent retired generation (unversioned 404, generation-pinned 200) MUST fail F06.
+        orig_req=self.lab.session.request
+        def archived_retired_gen(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='GET' and retired_name.rsplit('/',1)[1] in url and p.get('generation')==str(retired_gen):
+                if retired_name not in self.lab.session.objects:
+                    return fixture.Resp(200,json.dumps({'name':retired_name,'generation':str(retired_gen),'size':str(len(retired_bytes)),'contentType':'application/json'}).encode())
+            return orig_req(method,url,**kw)
+        self.lab.session.request=archived_retired_gen
+        try:
+            with self.assertRaises(Stop):
+                run_sweep_drill(self.lab.co,auth=self.auth,require_clean_inventory=True)
+        finally:
+            self.lab.session.request=orig_req
+        # Re-establish a clean 3-snapshot state with retired object and verify strict F06 PASS.
+        self.lab.session.ver=4
+        self.lab.session.data=fixture.DATA.replace(b'0.023',b'0.033').replace(b'00:16:00',b'00:20:00')
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         res=run_sweep_drill(self.lab.co,auth=self.auth,require_clean_inventory=True)
         self.assertTrue(res['final_inventory_verified'])
+        self.assertEqual(res['retired_generations_verified'],1)
         self.assertEqual(res['removed'],1)
         self.assertEqual(res['second_removed'],0)
         self.assertEqual(len(self.lab.session.objects),2)

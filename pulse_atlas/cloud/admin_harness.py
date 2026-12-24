@@ -25,6 +25,13 @@ class UnresolvedCleanupError(Stop):
         super().__init__(message)
         self.checkpoint=dict(checkpoint)
 
+class InsufficientBudgetError(Stop):
+    """Raised when effective lease, permit, and fallback-drain budget is insufficient (reports BLOCKED)."""
+    def __init__(self,message:str,report:dict):
+        super().__init__(message)
+        self.status='BLOCKED'
+        self.report=dict(report)
+
 def _uncertain_http(err:ApiError)->bool:
     return err.status in (408,499) or 500<=err.status<600
 
@@ -37,16 +44,23 @@ class HarnessAuthorization:
     file_id:str
     epoch:str
     source_generation:str
+    runtime_email:str
     reader_email:str
     admin_harness_email:str
     expires:int
     approved_ops:frozenset
     mode:str
+    build_service_account:str|None=None
 
 def verify_harness_scope(scope,now:int)->HarnessAuthorization:
     info=validate_scope(scope,now)
     if 'run-admin-harness' not in scope.approved_ops or not scope.admin_harness_email:
         raise Stop('admin harness operation not approved')
+    disallowed={scope.runtime_email.lower(),scope.reader_email.lower()}
+    if scope.build_service_account:
+        disallowed.add(scope.build_service_account.lower())
+    if scope.admin_harness_email.lower() in disallowed:
+        raise Stop('admin harness identity must be distinct from runtime, reader, and build identities')
     return HarnessAuthorization(
         project=scope.permit.project,
         run=scope.permit.run,
@@ -55,11 +69,13 @@ def verify_harness_scope(scope,now:int)->HarnessAuthorization:
         file_id=scope.synthetic_file,
         epoch=scope.epoch,
         source_generation=scope.source_generation,
+        runtime_email=scope.runtime_email,
         reader_email=scope.reader_email,
         admin_harness_email=scope.admin_harness_email,
         expires=scope.permit.expires,
         approved_ops=scope.approved_ops,
         mode=info['mode'],
+        build_service_account=scope.build_service_account,
     )
 
 def _bind_auth(auth:HarnessAuthorization,*,store,objects=None,reader=None,clock=None)->None:
@@ -133,9 +149,12 @@ def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,pa
         reconciled_unknown_cleanup=False
         retired_before=tuple(s.retired)
         protected=[r for r in (s.current,s.previous) if r is not None]
+        retired_gens:dict[str,int]={}
         if require_clean_inventory:
             if s.active is not None:
                 raise Stop('sweep drill requires no active candidate')
+            if s.current is None or s.previous is None or len(retired_before)<1:
+                raise Stop('sweep drill requires current, previous, and at least one retired object')
             pre_items=_list_epoch_objects(co.objects,s.control.epoch,end)
             expected_names={r.name for r in protected}|set(retired_before)
             if {name for name,_ in pre_items}!=expected_names or len(pre_items)!=len(expected_names):
@@ -143,6 +162,11 @@ def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,pa
             for ref in protected:
                 if (ref.name,ref.generation) not in pre_items:
                     raise Stop('protected object missing before sweep drill')
+            for name,gen in pre_items:
+                if name in retired_before:
+                    retired_gens[name]=gen
+            if set(retired_gens)!=set(retired_before):
+                raise Stop('retired object missing before sweep drill')
         try:
             # Verify budget before dispatching create so pre-dispatch expiry never implies an applied create.
             clock.remaining(end)
@@ -228,11 +252,19 @@ def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,pa
                 try:co.objects.metadata(name,end)
                 except ApiError as err:
                     if err.status!=404 or not err.structured or err.reasons!=('notFound',):raise
-                    retired_absent+=1
                 else:
                     raise Stop('retired object still present after sweep')
+                if name in retired_gens:
+                    try:co.objects.metadata(name,end,retired_gens[name])
+                    except ApiError as err:
+                        if err.status!=404 or not err.structured or err.reasons!=('notFound',):raise
+                    else:
+                        raise Stop('retired object generation still present after sweep')
+                retired_absent+=1
             if any(name in after.retired for name in retired_before):
                 raise Stop('retired metadata not cleared after sweep')
+            if require_clean_inventory and first['removed']!=len(retired_before):
+                raise Stop('sweep did not remove expected retired count')
             if first['unknown']<1 or second['removed']!=0:
                 raise Stop('sweep invariants not met')
         finally:
@@ -361,6 +393,7 @@ def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,pa
         'unknown_cleaned':True,
         'reconciled_unknown_create':reconciled_unknown_create,
         'reconciled_unknown_cleanup':reconciled_unknown_cleanup,
+        'retired_generations_verified':len(retired_gens),
         'final_inventory_verified':final_inventory_verified,
     }
 
@@ -503,20 +536,94 @@ def _rollback_undispatched(store,tx:bytes|None,cutoff:int,*,drain_sleep=time.sle
             rolled_back=False
     drained=0.0
     if not rolled_back and drain_seconds>0:
+        remaining=min(store.clock.permit.expires,cutoff)-store.clock.now()
+        required=int(math.ceil(drain_seconds+5))
+        if remaining<required:
+            raise InsufficientBudgetError('insufficient remaining permit/auth budget for fallback lock drain',{
+                'status':'BLOCKED',
+                'stage':'lock_drain',
+                'effective_remaining':remaining,
+                'required_seconds':required,
+            })
         drain_sleep(drain_seconds)
         drained=float(drain_seconds)
     return rolled_back,drained
+
+def _resolve_tokeninfo_principal(credentials,*,auth_request=None)->str:
+    """Resolve authenticated principal email from Google tokeninfo for live credentials."""
+    if not getattr(credentials,'valid',False) or not getattr(credentials,'token',None):
+        refresh=getattr(credentials,'refresh',None)
+        if not callable(refresh):
+            raise Stop('admin credentials cannot be refreshed')
+        refresh(auth_request or Request())
+    token=getattr(credentials,'token',None)
+    if not isinstance(token,str) or not token.strip():
+        raise Stop('admin credential token unavailable')
+    session=requests.Session()
+    session.trust_env=False
+    session.mount('https://',requests.adapters.HTTPAdapter(max_retries=0))
+    try:
+        resp=session.get(
+            'https://oauth2.googleapis.com/tokeninfo',
+            headers={'Authorization':'Bearer '+token,'Accept-Encoding':'identity'},
+            allow_redirects=False,
+            timeout=(5,10),
+        )
+        if resp.status_code!=200:
+            raise Stop('admin tokeninfo verification failed')
+        payload=resp.json()
+    except Stop:
+        raise
+    except Exception as err:
+        raise Stop('admin tokeninfo verification failed') from err
+    finally:
+        session.close()
+    if not isinstance(payload,dict):
+        raise Stop('admin tokeninfo payload invalid')
+    email=payload.get('email')
+    verified=payload.get('email_verified')
+    if not isinstance(email,str) or not email.strip() or verified not in (True,'true','True'):
+        raise Stop('admin principal email not verified')
+    sa_email=getattr(credentials,'service_account_email',None)
+    if isinstance(sa_email,str) and sa_email and sa_email.lower()!=email.lower():
+        raise Stop('admin credential principal mismatch')
+    return email.strip()
+
+def _disallowed_admin_principals(auth:HarnessAuthorization)->set[str]:
+    out={auth.runtime_email.lower(),auth.reader_email.lower()}
+    if auth.build_service_account:
+        out.add(auth.build_service_account.lower())
+    return out
+
+def verify_admin_credentials(auth:HarnessAuthorization,credentials,*,auth_request=None,principal_verifier=None)->str:
+    """Verify the effective authenticated principal behind admin credentials matches auth.admin_harness_email."""
+    if (not isinstance(auth,HarnessAuthorization)
+        or not auth.admin_harness_email
+        or auth.admin_harness_email.lower() in _disallowed_admin_principals(auth)):
+        raise Stop('invalid harness admin identity')
+    if credentials is None:
+        raise Stop('explicit admin credentials required')
+    if principal_verifier is not None:
+        principal=principal_verifier(credentials)
+    else:
+        principal=_resolve_tokeninfo_principal(credentials,auth_request=auth_request)
+    if (not isinstance(principal,str) or not principal.strip()
+        or principal.strip().lower()!=auth.admin_harness_email.lower()
+        or principal.strip().lower() in _disallowed_admin_principals(auth)):
+        raise Stop('effective admin principal does not match authorized admin identity')
+    return principal.strip()
 
 class F07AdminContext:
     """Scoped administrator Firestore client with CommitDelay -> DispatchGuard -> AmbiguousCommit -> DownstreamObserver."""
     def __init__(self,*,store:Firestore,pins:Pins,delay_interceptor:CommitDelayInterceptor,
                  ambiguous_interceptor:AmbiguousCommitInterceptor,downstream_observer:DownstreamCommitObserver,
-                 channel,owns_channel:bool):
+                 verified_principal:str,channel,owns_channel:bool):
         self.store=store
         self.pins=pins
         self.delay_interceptor=delay_interceptor
         self.ambiguous_interceptor=ambiguous_interceptor
         self.downstream_observer=downstream_observer
+        self.verified_principal=verified_principal
         self._channel=channel
         self._owns_channel=owns_channel
     def close(self):
@@ -529,22 +636,8 @@ class F07AdminContext:
         self.close()
         return False
 
-def build_f07_admin_clients(*,auth:HarnessAuthorization,clock,credentials=None,auth_request=None,
-                            base_channel=None,sleep_fn=time.sleep)->F07AdminContext:
-    """Build dedicated TLS (or explicit offline loopback) admin Firestore clients with verified interceptor ordering."""
-    if base_channel is None:
-        if credentials is None:
-            raise Stop('explicit admin credentials required')
-        channel=secure_authorized_channel(
-            credentials,
-            auth_request or Request(),
-            'firestore.googleapis.com:443',
-            options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)],
-        )
-        owns_channel=True
-    else:
-        channel=base_channel
-        owns_channel=False
+def _assemble_f07_context(*,auth:HarnessAuthorization,clock,channel,owns_channel:bool,
+                          verified_principal:str,sleep_fn=time.sleep)->F07AdminContext:
     try:
         delay_interceptor=CommitDelayInterceptor(sleep_fn=sleep_fn)
         ambiguous_interceptor=AmbiguousCommitInterceptor()
@@ -569,6 +662,7 @@ def build_f07_admin_clients(*,auth:HarnessAuthorization,clock,credentials=None,a
             delay_interceptor=delay_interceptor,
             ambiguous_interceptor=ambiguous_interceptor,
             downstream_observer=downstream_observer,
+            verified_principal=verified_principal,
             channel=channel,
             owns_channel=owns_channel,
         )
@@ -576,6 +670,33 @@ def build_f07_admin_clients(*,auth:HarnessAuthorization,clock,credentials=None,a
         if owns_channel:
             channel.close()
         raise
+
+def build_f07_admin_clients(*,auth:HarnessAuthorization,clock,credentials,auth_request=None,
+                            principal_verifier=None,sleep_fn=time.sleep)->F07AdminContext:
+    """Build dedicated live TLS admin Firestore clients after verifying effective admin principal identity."""
+    principal=verify_admin_credentials(auth,credentials,auth_request=auth_request,principal_verifier=principal_verifier)
+    channel=secure_authorized_channel(
+        credentials,
+        auth_request or Request(),
+        'firestore.googleapis.com:443',
+        options=[('grpc.enable_retries',0),('grpc.enable_http_proxy',0)],
+    )
+    return _assemble_f07_context(
+        auth=auth,clock=clock,channel=channel,owns_channel=True,
+        verified_principal=principal,sleep_fn=sleep_fn,
+    )
+
+def _build_f07_loopback_clients(*,auth:HarnessAuthorization,clock,base_channel,
+                                verified_principal:str,sleep_fn=time.sleep)->F07AdminContext:
+    """Test-only loopback constructor isolated from production TLS build_f07_admin_clients."""
+    if (not isinstance(verified_principal,str) or not verified_principal.strip()
+        or verified_principal.strip().lower()!=auth.admin_harness_email.lower()
+        or verified_principal.strip().lower() in _disallowed_admin_principals(auth)):
+        raise Stop('loopback admin principal does not match authorized admin identity')
+    return _assemble_f07_context(
+        auth=auth,clock=clock,channel=base_channel,owns_channel=False,
+        verified_principal=verified_principal.strip(),sleep_fn=sleep_fn,
+    )
 
 def run_ambiguous_commit_drill(store,*,auth:HarnessAuthorization,old_state,new_state,cutoff:int,
                                interceptor:AmbiguousCommitInterceptor,mode:str='after',
@@ -744,26 +865,52 @@ def run_authority_change_drill(store,pins:Pins,*,auth:HarnessAuthorization,state
         'authority_serial':found_state.serial,
     }
 
+def _effective_remaining(clock,auth:HarnessAuthorization,state)->int:
+    return min(state.control.lease,clock.permit.expires,auth.expires)-clock.now()
+
 def run_f07_drill_sequence(ctx:F07AdminContext,*,auth:HarnessAuthorization,meter:str,anchor_utc:str,
-                           min_lease_remaining:int=120,cutoff_window_seconds:int=8,
+                           min_lease_remaining:int|None=None,cutoff_window_seconds:int=8,
                            drain_sleep=time.sleep,drain_seconds:float=65.0)->dict:
     """Execute the ordered H04/H03 F07 administrator drill sequence:
     1. Authority change -> 2. Ambiguous after apply -> 3. Ambiguous before apply (rollback/drain) ->
     4. Dispatch cutoff with wired CommitDelayInterceptor + zero downstream Commit proof (rollback/drain).
+    Enforces a hard effective lease+permit+drain reserve and rechecks before each mutation stage (raises
+    InsufficientBudgetError with status='BLOCKED' if insufficient; zero retries).
     """
     store=ctx.store;pins=ctx.pins;clock=store.clock
     _bind_auth(auth,store=store,clock=clock)
-    if type(min_lease_remaining) is not int or min_lease_remaining<30:
-        raise Stop('invalid minimum lease requirement')
+    if (not isinstance(ctx.verified_principal,str)
+        or ctx.verified_principal.lower()!=auth.admin_harness_email.lower()
+        or ctx.verified_principal.lower() in _disallowed_admin_principals(auth)):
+        raise Stop('f07 context admin principal mismatch')
     if type(cutoff_window_seconds) is not int or not 5<=cutoff_window_seconds<=15:
         raise Stop('invalid cutoff window')
+    if not isinstance(drain_seconds,(int,float)) or not math.isfinite(drain_seconds) or drain_seconds<65.0:
+        raise Stop('fallback lock drain must be at least 65 seconds')
+    required_initial=max(120,int(math.ceil(2*drain_seconds+cutoff_window_seconds+20)))
+    if min_lease_remaining is None:
+        effective_min=required_initial
+    else:
+        if type(min_lease_remaining) is not int or min_lease_remaining<required_initial:
+            raise Stop('minimum reserve below required lease+permit+drain floor')
+        effective_min=min_lease_remaining
+    completed:dict={}
+    def require_budget(stage:str,state,needed:int)->None:
+        rem=_effective_remaining(clock,auth,state)
+        if rem<needed:
+            raise InsufficientBudgetError(f'insufficient effective budget for {stage}',{
+                'status':'BLOCKED',
+                'stage':stage,
+                'effective_remaining':rem,
+                'required_seconds':needed,
+                'completed':dict(completed),
+            })
     with clock.bounded(auth.expires):
         end=min(clock.permit.expires,auth.expires)
         s0,_=store.read(end)
         if s0.active is not None or not effective(s0.control,clock.now()):
             raise Stop('f07 sequence requires stable authorized state with no active candidate')
-        if s0.control.lease-clock.now()<min_lease_remaining:
-            raise Stop('insufficient remaining lease for f07 drill sequence')
+        require_budget('authority_change',s0,effective_min)
         op_auth=secrets.token_hex(16)
         op_cutoff=secrets.token_hex(16)
         while op_cutoff==op_auth:
@@ -771,6 +918,8 @@ def run_f07_drill_sequence(ctx:F07AdminContext,*,auth:HarnessAuthorization,meter
         m_auth=Mutation(meter,anchor_utc,'Cooking','synthetic-f07-authority',0,op_auth,store.epoch,False)
         s1=replace(s0,serial=s0.serial+1)
         res_auth=run_authority_change_drill(store,pins,auth=auth,state=s0,updated_state=s1,mutation=m_auth,cutoff=end,eligible=True)
+        completed['authority_change']=res_auth
+        require_budget('ambiguous_after',s1,int(math.ceil(2*drain_seconds+cutoff_window_seconds+15)))
         s2=replace(s1,serial=s1.serial+1)
         res_after=run_ambiguous_commit_drill(
             store,auth=auth,old_state=s1,new_state=s2,cutoff=end,
@@ -780,6 +929,8 @@ def run_f07_drill_sequence(ctx:F07AdminContext,*,auth:HarnessAuthorization,meter
         )
         if not (res_after['update_ok'] and res_after['state_matches_new'] and res_after['downstream_commits']==1):
             raise Stop('ambiguous after-apply drill did not establish expected state')
+        completed['ambiguous_after']=res_after
+        require_budget('ambiguous_before',s2,int(math.ceil(2*drain_seconds+cutoff_window_seconds+10)))
         s3=replace(s2,serial=s2.serial+1)
         res_before=run_ambiguous_commit_drill(
             store,auth=auth,old_state=s2,new_state=s3,cutoff=end,
@@ -789,9 +940,17 @@ def run_f07_drill_sequence(ctx:F07AdminContext,*,auth:HarnessAuthorization,meter
         )
         if not (not res_before['update_ok'] and res_before['ambiguous'] and res_before['state_matches_old'] and res_before['downstream_commits']==0):
             raise Stop('ambiguous before-apply drill did not establish expected state')
+        completed['ambiguous_before']=res_before
+        require_budget('dispatch_cutoff',s2,int(math.ceil(drain_seconds+cutoff_window_seconds+10)))
         cutoff=min(clock.now()+cutoff_window_seconds,auth.expires,s2.control.lease)
         if cutoff-clock.now()<5:
-            raise Stop('insufficient remaining budget for dispatch cutoff drill')
+            raise InsufficientBudgetError('insufficient remaining budget for dispatch cutoff drill',{
+                'status':'BLOCKED',
+                'stage':'dispatch_cutoff',
+                'effective_remaining':cutoff-clock.now(),
+                'required_seconds':5,
+                'completed':dict(completed),
+            })
         m_cutoff=Mutation(meter,anchor_utc,'Cooking','synthetic-f07-cutoff',0,op_cutoff,store.epoch,False)
         res_cutoff=run_dispatch_cutoff_drill(
             store,pins,auth=auth,state=s2,mutation=m_cutoff,cutoff=cutoff,
@@ -799,10 +958,13 @@ def run_f07_drill_sequence(ctx:F07AdminContext,*,auth:HarnessAuthorization,meter
             downstream_observer=ctx.downstream_observer,
             eligible=True,drain_sleep=drain_sleep,drain_seconds=drain_seconds,
         )
+        completed['dispatch_cutoff']=res_cutoff
         final_state,_=store.read(end)
         if final_state!=s2:
             raise Stop('final control state drifted during f07 drill sequence')
     return {
+        'status':'PASS',
+        'verified_principal':ctx.verified_principal,
         'authority_change':res_auth,
         'ambiguous_after':res_after,
         'ambiguous_before':res_before,
