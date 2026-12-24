@@ -1,15 +1,17 @@
 """Separate administrator-operated synthetic fault and sweep harness (F06/F07).
 Never imported by app.py or serve.py. No public routes, fault headers, or debug toggles.
-All mutating drills require a validated HarnessAuthorization bound to the exact clients.
+All mutating drills require a validated HarnessAuthorization bound to exact client
+destinations and constrained by Clock.bounded(auth.expires).
 """
 from __future__ import annotations
 from dataclasses import dataclass
+import hashlib,json,secrets
 import grpc,requests
 from google.api_core import exceptions as exc
 from pulse_atlas.engine import LOCAL
 from .contract import effective
 from .pins import Pins,hashtext,anchor
-from .providers import Stop,ApiError,Ambiguous
+from .providers import Stop,ApiError,Ambiguous,segment
 from .run_manifest import validate as validate_scope
 
 @dataclass(frozen=True)
@@ -51,84 +53,122 @@ def _bind_auth(auth:HarnessAuthorization,*,store,objects=None,reader=None)->None
         or 'run-admin-harness' not in auth.approved_ops
         or not auth.admin_harness_email):
         raise Stop('harness authorization required')
-    if store.clock.now()>=auth.expires:
-        raise Stop('harness authorization expired')
+    try:
+        store.clock.remaining(auth.expires)
+    except Stop:
+        raise Stop('harness authorization expired') from None
     expected_db=f'projects/{auth.project}/databases/{auth.database}'
+    expected_name=expected_db+'/documents/pulse_feasibility_runs/'+auth.run
     if (store.clock.permit.project!=auth.project
         or store.clock.permit.run!=auth.run
         or store.db!=expected_db
+        or store.name!=expected_name
         or store.file_id!=auth.file_id
         or store.epoch!=auth.epoch
         or store.generation!=auth.source_generation):
         raise Stop('harness store binding mismatch')
     if objects is not None:
-        if objects.bucket!=auth.bucket or objects.prefix!=auth.run+'/':
+        expected_obj_path='/storage/v1/b/'+segment(auth.bucket)+'/o'
+        if (objects.http.clock is not store.clock
+            or objects.bucket!=auth.bucket
+            or objects.prefix!=auth.run+'/'
+            or objects.path!=expected_obj_path):
             raise Stop('harness bucket binding mismatch')
     if reader is not None:
-        if reader.file!=auth.file_id or reader.reader!=auth.reader_email:
+        expected_drive_path='/drive/v3/files/'+segment(auth.file_id)
+        if (reader.http.clock is not store.clock
+            or reader.file!=auth.file_id
+            or reader.reader!=auth.reader_email
+            or reader.path!=expected_drive_path):
             raise Stop('harness reader binding mismatch')
 
 def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,page_token:str|None=None)->dict:
-    """Verify bounded sweep protects current/previous/unknown objects and removes retired objects."""
+    """Verify bounded sweep protects current/previous/unknown objects and removes retired objects.
+    Never deletes pre-existing objects on definitive rejection (e.g. HTTP 412) or ownership mismatch.
+    """
     _bind_auth(auth,store=co.store,objects=co.objects,reader=co.reader)
     if type(unknown_seq_offset) is not int or unknown_seq_offset<2:
         raise Stop('invalid unknown sequence offset')
-    end=min(co.clock.permit.expires,auth.expires)
-    s=co.read(end)
-    if not effective(s.control,co.clock.now()) or s.current is None:
-        raise Stop('sweep drill requires authorized snapshot')
-    end=min(end,s.control.lease)
-    unknown_name=f'{s.run}/{s.control.epoch}/{s.seq+unknown_seq_offset}'
-    unknown_gen=None
-    reconciled_unknown_create=False
-    retired_before=tuple(s.retired)
-    protected=[r for r in (s.current,s.previous) if r is not None]
-    try:
+    with co.clock.bounded(auth.expires):
+        end=min(co.clock.permit.expires,auth.expires)
+        s=co.read(end)
+        if not effective(s.control,co.clock.now()) or s.current is None:
+            raise Stop('sweep drill requires authorized snapshot')
+        end=min(end,s.control.lease)
+        unknown_name=f'{s.run}/{s.control.epoch}/{s.seq+unknown_seq_offset}'
+        probe_payload=json.dumps({'pulse_sweep_probe':secrets.token_hex(16)},separators=(',',':')).encode('ascii')
+        probe_sha=hashlib.sha256(probe_payload).hexdigest()
+        owned_gen:int|None=None
+        ambiguous_create=False
+        reconciled_unknown_create=False
+        reconciled_unknown_cleanup=False
+        retired_before=tuple(s.retired)
+        protected=[r for r in (s.current,s.previous) if r is not None]
         try:
-            unknown_gen=co.objects.create(unknown_name,b'{}',end)
-        except Ambiguous:
-            # No blind upload retry: reconcile exact reserved name via read-only metadata.
-            unknown_gen,_=co.objects.metadata(unknown_name,end)
-            reconciled_unknown_create=True
-        first=co.sweep(page_token)
-        second=co.sweep(page_token)
-        after=co.read(end)
-        for ref in protected:
-            g,_=co.objects.metadata(ref.name,end,ref.generation)
-            if g!=ref.generation:raise Stop('protected object generation mismatch')
-        ug,_=co.objects.metadata(unknown_name,end,unknown_gen)
-        if ug!=unknown_gen:raise Stop('unknown object missing after sweep')
-        retired_absent=0
-        for name in retired_before:
-            try:co.objects.metadata(name,end)
+            try:
+                owned_gen=co.objects.create(unknown_name,probe_payload,end)
             except ApiError as err:
-                if err.status!=404 or not err.structured or err.reasons!=('notFound',):raise
-                retired_absent+=1
-            else:
-                raise Stop('retired object still present after sweep')
-        if any(name in after.retired for name in retired_before):
-            raise Stop('retired metadata not cleared after sweep')
-        if first['unknown']<1 or second['removed']!=0:
-            raise Stop('sweep invariants not met')
-    finally:
-        cleanup_end=min(co.clock.permit.expires,auth.expires)
-        if unknown_gen is None:
-            try:unknown_gen,_=co.objects.metadata(unknown_name,cleanup_end)
-            except ApiError as err:
-                if err.status==404 and err.structured and err.reasons==('notFound',):
-                    unknown_gen=None
-                else:raise
-        if unknown_gen is not None:
-            try:co.objects.delete(unknown_name,unknown_gen,cleanup_end)
-            except ApiError as err:
-                if err.status not in (404,412):raise
+                # Definitive rejection (including HTTP 412 pre-existing collision): never delete pre-existing object.
+                if err.status==412:
+                    raise Stop('unknown probe slot already occupied') from err
+                raise
             except Ambiguous:
-                pass
-            try:co.objects.metadata(unknown_name,cleanup_end)
-            except ApiError as err:
-                if err.status!=404 or not err.structured or err.reasons!=('notFound',):raise
-            else:
-                raise Stop('injected unknown object cleanup failed')
+                ambiguous_create=True
+                # No blind upload retry: reconcile exact reserved name AND verify unique payload ownership.
+                cand_gen,_=co.objects.metadata(unknown_name,end)
+                found_bytes=co.objects.read(unknown_name,cand_gen,end)
+                if found_bytes!=probe_payload or hashlib.sha256(found_bytes).hexdigest()!=probe_sha:
+                    raise Stop('unknown probe ownership mismatch')
+                owned_gen=cand_gen
+                reconciled_unknown_create=True
+            first=co.sweep(page_token)
+            second=co.sweep(page_token)
+            after=co.read(end)
+            for ref in protected:
+                g,_=co.objects.metadata(ref.name,end,ref.generation)
+                if g!=ref.generation:raise Stop('protected object generation mismatch')
+            ug,_=co.objects.metadata(unknown_name,end,owned_gen)
+            if ug!=owned_gen:raise Stop('unknown object missing after sweep')
+            retired_absent=0
+            for name in retired_before:
+                try:co.objects.metadata(name,end)
+                except ApiError as err:
+                    if err.status!=404 or not err.structured or err.reasons!=('notFound',):raise
+                    retired_absent+=1
+                else:
+                    raise Stop('retired object still present after sweep')
+            if any(name in after.retired for name in retired_before):
+                raise Stop('retired metadata not cleared after sweep')
+            if first['unknown']<1 or second['removed']!=0:
+                raise Stop('sweep invariants not met')
+        finally:
+            cleanup_end=min(co.clock.permit.expires,auth.expires)
+            # Only attempt ownership discovery in finally if creation was ambiguous and ownership not yet resolved.
+            if owned_gen is None and ambiguous_create:
+                try:
+                    cand_gen,_=co.objects.metadata(unknown_name,cleanup_end)
+                except ApiError as err:
+                    if err.status==404 and err.structured and err.reasons==('notFound',):
+                        cand_gen=None
+                    else:
+                        raise
+                if cand_gen is not None:
+                    found_bytes=co.objects.read(unknown_name,cand_gen,cleanup_end)
+                    if found_bytes==probe_payload and hashlib.sha256(found_bytes).hexdigest()==probe_sha:
+                        owned_gen=cand_gen
+            if owned_gen is not None:
+                try:
+                    co.objects.delete(unknown_name,owned_gen,cleanup_end)
+                except ApiError as err:
+                    if err.status not in (404,412):raise
+                except Ambiguous:
+                    reconciled_unknown_cleanup=True
+                try:
+                    co.objects.metadata(unknown_name,cleanup_end)
+                except ApiError as err:
+                    if err.status!=404 or not err.structured or err.reasons!=('notFound',):raise
+                else:
+                    raise Stop('injected unknown object cleanup failed')
     return {
         'removed':first['removed'],
         'second_removed':second['removed'],
@@ -137,6 +177,7 @@ def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,pa
         'retired_absent':retired_absent,
         'unknown_cleaned':True,
         'reconciled_unknown_create':reconciled_unknown_create,
+        'reconciled_unknown_cleanup':reconciled_unknown_cleanup,
     }
 
 def run_lost_upload_ack_drill(co,*,auth:HarnessAuthorization)->dict:
@@ -158,18 +199,19 @@ def run_lost_upload_ack_drill(co,*,auth:HarnessAuthorization)->dict:
             except Exception:pass
             raise requests.ConnectionError('simulated lost upload ack')
         return resp
-    session.request=wrapped
-    try:
-        result=co.refresh()
-    finally:
-        session.request=orig
-    end=min(co.clock.permit.expires,auth.expires)
-    s=co.read(end)
-    if result!='ACCEPTED' or posts['count']!=1 or not posts['dropped'] or s.current is None:
-        raise Stop('lost upload ack reconciliation failed')
-    g,_=co.objects.metadata(s.current.name,end,s.current.generation)
-    if g!=s.current.generation:
-        raise Stop('reconciled object generation mismatch')
+    with co.clock.bounded(auth.expires):
+        session.request=wrapped
+        try:
+            result=co.refresh()
+        finally:
+            session.request=orig
+        end=min(co.clock.permit.expires,auth.expires)
+        s=co.read(end)
+        if result!='ACCEPTED' or posts['count']!=1 or not posts['dropped'] or s.current is None:
+            raise Stop('lost upload ack reconciliation failed')
+        g,_=co.objects.metadata(s.current.name,end,s.current.generation)
+        if g!=s.current.generation:
+            raise Stop('reconciled object generation mismatch')
     return {
         'result':result,
         'upload_posts':posts['count'],
@@ -201,18 +243,20 @@ class AmbiguousCommitInterceptor(grpc.UnaryUnaryClientInterceptor):
 def run_ambiguous_commit_drill(store,*,auth:HarnessAuthorization,old_state,new_state,cutoff:int,interceptor:AmbiguousCommitInterceptor,mode:str='after')->dict:
     """Inject a single before/after Commit transport error and verify no blind retry + exact readback."""
     _bind_auth(auth,store=store)
-    before_calls=interceptor.commit_calls
-    interceptor.arm(mode)
-    ambiguous=False
-    ok=False
-    try:
-        ok=store.update(old_state,new_state,min(cutoff,auth.expires))
-    except Ambiguous:
-        ambiguous=True
-    calls=interceptor.commit_calls-before_calls
-    if calls!=1:
-        raise Stop('unexpected commit retry count')
-    found,_=store.read(min(store.clock.permit.expires,auth.expires))
+    with store.clock.bounded(auth.expires):
+        bound_cutoff=min(cutoff,auth.expires)
+        before_calls=interceptor.commit_calls
+        interceptor.arm(mode)
+        ambiguous=False
+        ok=False
+        try:
+            ok=store.update(old_state,new_state,bound_cutoff)
+        except Ambiguous:
+            ambiguous=True
+        calls=interceptor.commit_calls-before_calls
+        if calls!=1:
+            raise Stop('unexpected commit retry count')
+        found,_=store.read(min(store.clock.permit.expires,auth.expires))
     return {
         'mode':mode,
         'commit_calls':calls,
@@ -230,29 +274,30 @@ def run_dispatch_cutoff_drill(store,pins:Pins,*,auth:HarnessAuthorization,state,
     mutation.validate()
     if mutation.epoch!=store.epoch or not eligible:
         raise Stop('dispatch cutoff drill requires valid eligible mutation')
-    read_cutoff=min(store.clock.permit.expires,auth.expires)
-    current,_=store.read(read_cutoff)
-    if current!=state or not effective(current.control,store.clock.now()):
-        raise Stop('dispatch cutoff drill requires matching authorized baseline')
-    day_str=anchor(mutation.utc).astimezone(LOCAL).date().isoformat()
-    receipt_name=pins.path('receipts',hashtext(mutation.epoch,mutation.operation))
-    if pins.read(receipt_name,read_cutoff)[0] is not None:
-        raise Stop('dispatch cutoff drill requires fresh operation id')
-    _,day_before,_=pins.day(mutation.meter,day_str,read_cutoff)
-    reason=None
-    try:
-        pins.mutate(state,mutation,min(cutoff,auth.expires),eligible=True)
-    except Stop as err:
-        if err.args!=('pin dispatch cutoff',):
-            raise Stop('unexpected rejection mechanism in dispatch cutoff drill') from err
-        reason=err.args[0]
-    if reason!='pin dispatch cutoff':
-        raise Stop('dispatch cutoff did not block commit')
-    found_state,_=store.read(read_cutoff)
-    found_receipt,_=pins.read(receipt_name,read_cutoff)
-    _,day_after,_=pins.day(mutation.meter,day_str,read_cutoff)
-    if found_receipt is not None or day_after!=day_before or found_state!=state:
-        raise Stop('unexpected write observed after dispatch cutoff')
+    with store.clock.bounded(auth.expires):
+        read_cutoff=min(store.clock.permit.expires,auth.expires)
+        current,_=store.read(read_cutoff)
+        if current!=state or not effective(current.control,store.clock.now()):
+            raise Stop('dispatch cutoff drill requires matching authorized baseline')
+        day_str=anchor(mutation.utc).astimezone(LOCAL).date().isoformat()
+        receipt_name=pins.path('receipts',hashtext(mutation.epoch,mutation.operation))
+        if pins.read(receipt_name,read_cutoff)[0] is not None:
+            raise Stop('dispatch cutoff drill requires fresh operation id')
+        _,day_before,_=pins.day(mutation.meter,day_str,read_cutoff)
+        reason=None
+        try:
+            pins.mutate(state,mutation,min(cutoff,auth.expires),eligible=True)
+        except Stop as err:
+            if err.args!=('pin dispatch cutoff',):
+                raise Stop('unexpected rejection mechanism in dispatch cutoff drill') from err
+            reason=err.args[0]
+        if reason!='pin dispatch cutoff':
+            raise Stop('dispatch cutoff did not block commit')
+        found_state,_=store.read(read_cutoff)
+        found_receipt,_=pins.read(receipt_name,read_cutoff)
+        _,day_after,_=pins.day(mutation.meter,day_str,read_cutoff)
+        if found_receipt is not None or day_after!=day_before or found_state!=state:
+            raise Stop('unexpected write observed after dispatch cutoff')
     return {
         'blocked':True,
         'reason':reason,
@@ -269,31 +314,32 @@ def run_authority_change_drill(store,pins:Pins,*,auth:HarnessAuthorization,state
     mutation.validate()
     if mutation.epoch!=store.epoch or not eligible or updated_state.serial!=state.serial+1 or updated_state==state:
         raise Stop('authority change drill requires valid mutation and serial bump')
-    bound_cutoff=min(cutoff,auth.expires)
-    current,_=store.read(bound_cutoff)
-    if current!=state or not effective(current.control,store.clock.now()):
-        raise Stop('authority change drill requires matching authorized baseline')
-    day_str=anchor(mutation.utc).astimezone(LOCAL).date().isoformat()
-    receipt_name=pins.path('receipts',hashtext(mutation.epoch,mutation.operation))
-    if pins.read(receipt_name,bound_cutoff)[0] is not None:
-        raise Stop('authority change drill requires fresh operation id')
-    _,day_before,_=pins.day(mutation.meter,day_str,bound_cutoff)
-    if not store.update(state,updated_state,bound_cutoff):
-        raise Stop('failed to apply intervening authority update')
-    reason=None
-    try:
-        pins.mutate(state,mutation,bound_cutoff,eligible=True)
-    except Stop as err:
-        if err.args!=('authority changed',):
-            raise Stop('unexpected rejection mechanism in authority change drill') from err
-        reason=err.args[0]
-    if reason!='authority changed':
-        raise Stop('stale authority mutation was not rejected')
-    found_receipt,_=pins.read(receipt_name,bound_cutoff)
-    _,day_after,_=pins.day(mutation.meter,day_str,bound_cutoff)
-    found_state,_=store.read(bound_cutoff)
-    if found_receipt is not None or day_after!=day_before or found_state!=updated_state:
-        raise Stop('stale authority wrote unexpected state')
+    with store.clock.bounded(auth.expires):
+        bound_cutoff=min(cutoff,auth.expires)
+        current,_=store.read(bound_cutoff)
+        if current!=state or not effective(current.control,store.clock.now()):
+            raise Stop('authority change drill requires matching authorized baseline')
+        day_str=anchor(mutation.utc).astimezone(LOCAL).date().isoformat()
+        receipt_name=pins.path('receipts',hashtext(mutation.epoch,mutation.operation))
+        if pins.read(receipt_name,bound_cutoff)[0] is not None:
+            raise Stop('authority change drill requires fresh operation id')
+        _,day_before,_=pins.day(mutation.meter,day_str,bound_cutoff)
+        if not store.update(state,updated_state,bound_cutoff):
+            raise Stop('failed to apply intervening authority update')
+        reason=None
+        try:
+            pins.mutate(state,mutation,bound_cutoff,eligible=True)
+        except Stop as err:
+            if err.args!=('authority changed',):
+                raise Stop('unexpected rejection mechanism in authority change drill') from err
+            reason=err.args[0]
+        if reason!='authority changed':
+            raise Stop('stale authority mutation was not rejected')
+        found_receipt,_=pins.read(receipt_name,bound_cutoff)
+        _,day_after,_=pins.day(mutation.meter,day_str,bound_cutoff)
+        found_state,_=store.read(bound_cutoff)
+        if found_receipt is not None or day_after!=day_before or found_state!=updated_state:
+            raise Stop('stale authority wrote unexpected state')
     return {
         'rejected':True,
         'reason':reason,

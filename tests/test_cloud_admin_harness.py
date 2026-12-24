@@ -1,6 +1,6 @@
 """Offline verification of the separate administrator F06/F07 fault and sweep harness."""
 from dataclasses import replace
-import unittest,grpc
+import unittest,grpc,requests
 from google.cloud.firestore_v1.services.firestore import FirestoreClient
 from google.cloud.firestore_v1.services.firestore.transports.grpc import FirestoreGrpcTransport
 import test_cloud_integration as fixture
@@ -15,7 +15,7 @@ from pulse_atlas.cloud.admin_harness import (
 )
 from pulse_atlas.cloud.migration import opaque
 from pulse_atlas.cloud.pins import Pins,Mutation
-from pulse_atlas.cloud.providers import Permit,Stop
+from pulse_atlas.cloud.providers import Permit,Objects,Stop
 from pulse_atlas.cloud.run_manifest import Scope,CORE
 from pulse_atlas.cloud.store import Firestore,DispatchGuard
 
@@ -31,8 +31,9 @@ class AdminHarness(unittest.TestCase):
             'approval',CORE|{'run-admin-harness'},'0.10','0.50',now,False,False,True,True,True,
             admin_harness_email='admin@example.invalid',
         )
-        # Align mock bucket name with validated Scope bucket.
-        self.lab.objects.bucket=self.base_scope.bucket
+        # Construct Objects with the actual authorized bucket (not mutating .bucket after construction).
+        self.lab.objects=Objects(self.lab.objects.http,self.base_scope.bucket,self.lab.objects.runtime)
+        self.lab.co.objects=self.lab.objects
         self.auth=verify_harness_scope(self.base_scope,now)
     def test_verify_harness_scope_and_binding_enforcement(self):
         with self.assertRaises(Stop):
@@ -48,16 +49,107 @@ class AdminHarness(unittest.TestCase):
         ):
             with self.assertRaises(Stop):run_sweep_drill(self.lab.co,auth=bad_auth)
             with self.assertRaises(Stop):run_lost_upload_ack_drill(self.lab.co,auth=bad_auth)
-    def test_sweep_drill_protects_objects_and_reconciles_ambiguous_unknown_create(self):
+        # Mismatched effective request destination path (e.g. bucket attribute edited after construction) must be rejected.
+        mismatched_obj=Objects(self.lab.objects.http,'wrong-bucket-name',self.lab.objects.runtime)
+        mismatched_obj.bucket=self.base_scope.bucket
+        orig_obj=self.lab.co.objects
+        self.lab.co.objects=mismatched_obj
+        try:
+            with self.assertRaises(Stop):run_sweep_drill(self.lab.co,auth=self.auth)
+            with self.assertRaises(Stop):run_lost_upload_ack_drill(self.lab.co,auth=self.auth)
+        finally:
+            self.lab.co.objects=orig_obj
+    def test_harness_authorization_expiry_mid_refresh_and_mid_sweep_blocks_writes(self):
+        # Short 5s harness authorization against 600s underlying permit.
+        short_auth=replace(self.auth,expires=fixture.NOW+5)
+        orig_req=self.lab.session.request
+        def delay_on_mint(method,url,**kw):
+            if 'iamcredentials.googleapis.com' in url:
+                self.lab.t+=6;self.lab.m+=6
+            return orig_req(method,url,**kw)
+        self.lab.session.request=delay_on_mint
+        try:
+            with self.assertRaises(Stop):run_lost_upload_ack_drill(self.lab.co,auth=short_auth)
+        finally:
+            self.lab.session.request=orig_req
+        # Zero GCS objects uploaded and control never reached AUTHORIZED.
+        self.assertEqual(len(self.lab.session.objects),0)
+        self.assertNotEqual(self.lab.state().control.state,'AUTHORIZED')
+        # Reset fresh lab for mid-sweep expiry test.
+        lab2=fixture.Integration();lab2.setUp();self.addCleanup(lab2.doCleanups)
+        lab2.objects=Objects(lab2.objects.http,self.base_scope.bucket,lab2.objects.runtime)
+        lab2.co.objects=lab2.objects
+        self.assertEqual(lab2.co.refresh(),'ACCEPTED')
+        for ver,kwh,minute in ((2,b'0.031',b'18'),(3,b'0.032',b'19')):
+            lab2.session.ver=ver
+            lab2.session.data=fixture.DATA.replace(b'0.023',kwh).replace(b'00:16:00',b'00:'+minute+b':00')
+            self.assertEqual(lab2.co.refresh(),'ACCEPTED')
+        objs_before=dict(lab2.session.objects)
+        short_sweep_auth=replace(self.auth,expires=lab2.t+5)
+        orig_req2=lab2.session.request
+        def delay_before_delete(method,url,**kw):
+            if method=='GET' and url.endswith('/o'):
+                lab2.t+=6;lab2.m+=6
+            return orig_req2(method,url,**kw)
+        lab2.session.request=delay_before_delete
+        try:
+            with self.assertRaises(Stop):run_sweep_drill(lab2.co,auth=short_sweep_auth)
+        finally:
+            lab2.session.request=orig_req2
+        # No retired object deleted after harness expiry (all original 3 objects survive).
+        for name,(g,_) in objs_before.items():
+            self.assertEqual(lab2.session.objects[name][0],g)
+    def test_sweep_drill_preserves_preexisting_collision_and_ownership_mismatch(self):
+        self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
+        s=self.lab.state()
+        target=f'{s.run}/{s.control.epoch}/{s.seq+100}'
+        # Pre-existing object at proposed injection slot -> HTTP 412 -> MUST survive untouched.
+        self.lab.session.seq+=1
+        pre_gen=self.lab.session.seq
+        pre_bytes=b'{"preexisting":"do-not-delete"}'
+        self.lab.session.objects[target]=(pre_gen,pre_bytes)
+        with self.assertRaises(Stop):
+            run_sweep_drill(self.lab.co,auth=self.auth)
+        self.assertEqual(self.lab.session.objects.get(target),(pre_gen,pre_bytes))
+        # Ambiguous create where existing object has different payload -> ownership mismatch -> MUST survive untouched.
+        orig_req=self.lab.session.request
+        dropped={'done':False}
+        def drop_create(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==target and not dropped['done']:
+                dropped['done']=True
+                raise requests.ConnectionError('simulated ambiguous create over preexisting')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=drop_create
+        try:
+            with self.assertRaises(Stop) as ctx:
+                run_sweep_drill(self.lab.co,auth=self.auth)
+            self.assertEqual(ctx.exception.args,('unknown probe ownership mismatch',))
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(self.lab.session.objects.get(target),(pre_gen,pre_bytes))
+    def test_sweep_drill_reconciles_ambiguous_create_and_ambiguous_cleanup(self):
         self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         for ver,kwh,minute in ((2,b'0.031',b'18'),(3,b'0.032',b'19')):
             self.lab.session.ver=ver
             self.lab.session.data=fixture.DATA.replace(b'0.023',kwh).replace(b'00:16:00',b'00:'+minute+b':00')
             self.assertEqual(self.lab.co.refresh(),'ACCEPTED')
         self.assertEqual(len(self.lab.session.objects),3)
-        # Simulate lost reply on the injected unknown-object create -> must reconcile & still clean up.
+        # Simulate both lost create reply AND lost cleanup delete reply (after server applied delete).
         self.lab.session.lost=True
-        res=run_sweep_drill(self.lab.co,auth=self.auth)
+        orig_req=self.lab.session.request
+        del_dropped={'done':False}
+        def drop_probe_delete(method,url,**kw):
+            resp=orig_req(method,url,**kw)
+            if method=='DELETE' and '%2F103' in url and not del_dropped['done']:
+                del_dropped['done']=True
+                raise requests.ConnectionError('simulated lost delete reply')
+            return resp
+        self.lab.session.request=drop_probe_delete
+        try:
+            res=run_sweep_drill(self.lab.co,auth=self.auth)
+        finally:
+            self.lab.session.request=orig_req
         self.assertEqual(res['removed'],1)
         self.assertEqual(res['second_removed'],0)
         self.assertEqual(res['unknown'],1)
@@ -65,6 +157,7 @@ class AdminHarness(unittest.TestCase):
         self.assertEqual(res['retired_absent'],1)
         self.assertTrue(res['unknown_cleaned'])
         self.assertTrue(res['reconciled_unknown_create'])
+        self.assertTrue(res['reconciled_unknown_cleanup'])
         self.assertEqual(len(self.lab.session.objects),2)
     def test_lost_upload_ack_drill_single_post_reconciles(self):
         res=run_lost_upload_ack_drill(self.lab.co,auth=self.auth)
@@ -113,7 +206,6 @@ class AdminHarness(unittest.TestCase):
         self.assertTrue(res['receipt_absent'])
         self.assertTrue(res['day_unchanged'])
         self.assertTrue(res['state_unchanged'])
-        # Unrelated failure (invalid epoch or pre-commit unavailable without DispatchGuard cutoff) must NOT pass.
         bad_epoch=replace(m,operation='c'*32,epoch='9'*32)
         with self.assertRaises(Stop):
             run_dispatch_cutoff_drill(self.lab.store,Pins(self.lab.store),auth=self.auth,state=s,mutation=bad_epoch,cutoff=lab.t+12,eligible=True)
@@ -133,7 +225,6 @@ class AdminHarness(unittest.TestCase):
         self.assertTrue(res['receipt_absent'])
         self.assertTrue(res['day_unchanged'])
         self.assertEqual(res['authority_serial'],s1.serial)
-        # Unrelated failure (expired cutoff on pin transaction) must NOT pass as authority changed.
         s2=replace(s1,serial=s1.serial+1)
         m2=replace(m,operation='e'*32)
         with self.assertRaises(Stop):
