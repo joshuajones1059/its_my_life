@@ -291,10 +291,10 @@ def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,pa
                             'cleanup_status':'unresolved_expired',
                         }) from exp_err
                     try:
-                        observed_gen,_=co.objects.metadata(unknown_name,cleanup_end)
+                        observed_gen,_=co.objects.metadata(unknown_name,cleanup_end,owned_gen)
                     except ApiError as err:
                         if err.status==404 and err.structured and err.reasons==('notFound',):
-                            pass  # Confirmed absent via strict structured 404/notFound; preserve original drill outcome.
+                            pass  # Confirmed owned_gen absent (live and noncurrent) via strict structured 404/notFound.
                         else:
                             raise UnresolvedCleanupError('sweep probe cleanup verification failed',{
                                 'object_name':unknown_name,
@@ -313,49 +313,13 @@ def run_sweep_drill(co,*,auth:HarnessAuthorization,unknown_seq_offset:int=100,pa
                             'cleanup_status':'unresolved_expired' if expired else 'unresolved_verification',
                         }) from err
                     else:
-                        if observed_gen==owned_gen:
-                            raise UnresolvedCleanupError('sweep probe still present after cleanup',{
-                                'object_name':unknown_name,
-                                'owned_generation':owned_gen,
-                                'observed_generation':observed_gen,
-                                'ownership_confirmed':True,
-                                'cleanup_status':'still_present',
-                            })
-                        # A different generation occupies the name; confirm owned_gen itself is strictly 404/notFound
-                        # without ever deleting the foreign replacement object.
-                        try:
-                            clock.remaining(cleanup_end)
-                            co.objects.metadata(unknown_name,cleanup_end,owned_gen)
-                        except ApiError as gen_err:
-                            if gen_err.status==404 and gen_err.structured and gen_err.reasons==('notFound',):
-                                reconciled_unknown_cleanup=True
-                            else:
-                                raise UnresolvedCleanupError('sweep probe generation verification failed',{
-                                    'object_name':unknown_name,
-                                    'owned_generation':owned_gen,
-                                    'observed_generation':observed_gen,
-                                    'ownership_confirmed':True,
-                                    'cleanup_status':'unresolved_verification',
-                                }) from gen_err
-                        except Stop as gen_err:
-                            expired=False
-                            try:clock.remaining(cleanup_end)
-                            except Stop:expired=True
-                            raise UnresolvedCleanupError('sweep probe generation verification unavailable',{
-                                'object_name':unknown_name,
-                                'owned_generation':owned_gen,
-                                'observed_generation':observed_gen,
-                                'ownership_confirmed':True,
-                                'cleanup_status':'unresolved_expired' if expired else 'unresolved_verification',
-                            }) from gen_err
-                        else:
-                            raise UnresolvedCleanupError('sweep probe generation still present after cleanup',{
-                                'object_name':unknown_name,
-                                'owned_generation':owned_gen,
-                                'observed_generation':observed_gen,
-                                'ownership_confirmed':True,
-                                'cleanup_status':'still_present',
-                            })
+                        raise UnresolvedCleanupError('sweep probe still present after cleanup',{
+                            'object_name':unknown_name,
+                            'owned_generation':owned_gen,
+                            'observed_generation':observed_gen,
+                            'ownership_confirmed':True,
+                            'cleanup_status':'still_present',
+                        })
     return {
         'removed':first['removed'],
         'second_removed':second['removed'],

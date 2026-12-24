@@ -436,14 +436,47 @@ class AdminHarness(unittest.TestCase):
             cp6=ctx6.exception.checkpoint
             self.assertEqual(cp6['cleanup_status'],'still_present')
             self.assertEqual(cp6['owned_generation'],owned_holder['pair'][0])
-            self.assertEqual(cp6['observed_generation'],foreign_holder['pair'][0])
+            self.assertEqual(cp6['observed_generation'],owned_holder['pair'][0])
         finally:
             self.lab.session.request=orig_req
         self.assertEqual(dels['n'],1)
         self.assertNotEqual(deleted_gens[0],str(foreign_holder['pair'][0]))
         self.assertEqual(self.lab.session.objects.get(target),foreign_holder['pair'])
         del self.lab.session.objects[target]
-        # 7. Unstructured 404 during verification GET is NOT treated as confirmed absence -> UnresolvedCleanupError(unresolved_verification).
+        # 7. Absent live object (unversioned GET -> 404/notFound) with surviving noncurrent owned_gen (M05) -> still_present, single DELETE.
+        dels['n']=0;owned_holder.clear();archived={'yes':False}
+        def absent_live_but_surviving_noncurrent_gen(method,url,**kw):
+            p=kw.get('params') or {}
+            if method=='POST' and p.get('name')==target:
+                orig_req(method,url,**kw)
+                owned_holder['pair']=self.lab.session.objects[target]
+                return fixture.Session.err(503,'backendError')
+            if method=='DELETE' and '%2F101' in url:
+                dels['n']+=1
+                # Live object removed, but noncurrent generation remains readable under GCS Object Versioning.
+                del self.lab.session.objects[target]
+                archived['yes']=True
+                return fixture.Session.err(503,'backendError')
+            if method=='GET' and '%2F101' in url and archived['yes']:
+                og,ob=owned_holder['pair']
+                if p.get('generation')==str(og):
+                    return fixture.Resp(200,json.dumps({'name':target,'generation':str(og),'size':str(len(ob)),'contentType':'application/json'}).encode())
+                return fixture.Session.err(404,'notFound')
+            return orig_req(method,url,**kw)
+        self.lab.session.request=absent_live_but_surviving_noncurrent_gen
+        try:
+            with self.assertRaises(UnresolvedCleanupError) as ctx7_m05:
+                run_sweep_drill(self.lab.co,auth=self.auth)
+            cp7_m05=ctx7_m05.exception.checkpoint
+            self.assertEqual(cp7_m05['cleanup_status'],'still_present')
+            self.assertTrue(cp7_m05['ownership_confirmed'])
+            self.assertEqual(cp7_m05['owned_generation'],owned_holder['pair'][0])
+            self.assertEqual(cp7_m05['observed_generation'],owned_holder['pair'][0])
+        finally:
+            self.lab.session.request=orig_req
+        self.assertEqual(dels['n'],1)
+        self.assertNotIn(target,self.lab.session.objects)
+        # 8. Unstructured 404 during verification GET is NOT treated as confirmed absence -> UnresolvedCleanupError(unresolved_verification).
         dels['n']=0;deleted={'yes':False}
         def unstructured_404_verify(method,url,**kw):
             p=kw.get('params') or {}
