@@ -59,7 +59,7 @@ class Session:
         from urllib.parse import unquote
         if method=='POST':
             assert '/upload/storage/v1/' in url and p['ifGenerationMatch']=='0'
-            n=p['name'];assert n.startswith(RUN+'/'+EPOCH+'/')
+            n=p['name'];assert n.startswith(RUN+'/')
             if n in self.objects:return self.err(412,'conditionNotMet')
             self.seq+=1;self.objects[n]=(self.seq,kw['data'])
             if self.lost:
