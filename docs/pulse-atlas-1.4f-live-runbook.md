@@ -222,3 +222,83 @@ support the API approach, not a claim current account permissions or services pa
   (original synthetic fixture untouched, Trash not emptied); reusable service
   accounts, shared APIs, and project-level custom OAuth `iap_web` setting
   retained.
+
+## 6. Sanitized checkpoint — 2026-12-26 Run 3A & Run 3B synthetic trials
+
+- **Baseline:** `main @ 992cf9b`, `us-east1`, isolated project reused,
+  `PULSE_FEASIBILITY_MODE=synthetic-only`, zero changes to genuine collector,
+  data, schedules, secrets, or the original synthetic Drive fixture.
+- **Run 3A (`F05`, `F06`, `F07`, `F08`) — PASS:**
+  - An initial 2026-12-24 attempt was aborted and torn down after a host DNS
+    drop and deadline expiry before the clean 2026-12-26 Run 3A v2 pass.
+  - Single Cloud Build (`e2-medium`, `CLOUD_LOGGING_ONLY`, `2m34s`, pinned
+    image digest; container scanning API not enabled).
+  - **F05:** Cold baseline (`ACCEPTED` / `SUCCESS`, `96/96` intervals,
+    `0.97 kWh`), warm render and live UI pin (`APPLIED`), changed-content valid
+    append (`ACCEPTED`, `current=g2`, `previous=g1`), metadata-only update
+    (`METADATA_ONLY`, identical object/generation/digests, unchanged seq),
+    invalid negative-kWh content (`CONTENT_REJECTED_AUTHORIZED`, rejection
+    warning surfaced while preserving prior accepted data), third valid append
+    (`ACCEPTED`, `current=g3`, `previous=g2`, `retired=[g1]`), and terminal
+    reader ACL revocation (`HTTP 503`, `state=DENIED`, `classification=DENIED`,
+    lease cleared, subsequent requests denied with zero mutations).
+  - **F06:** `admin_harness.run_sweep_drill(..., require_clean_inventory=True)`
+    passed (`removed=1`, `unknown=1`, `second_removed=0`,
+    `protected_verified=2`, `retired_absent=1`, `retired_generations_verified=1`,
+    `final_inventory_verified=True`). `run_lost_upload_ack_drill` and
+    abandoned-reservation subtests remain outside Run 3A scope.
+  - **F07:** Live UI `PUT`/`DELETE` pin (`APPLIED`, gen-2/3 tombstone), live
+    Firestore `Pins.mutate()` create, replay, stale-`expected_generation`
+    `CONFLICT`, delete tombstone, and stale-epoch rejection (zero write or
+    receipt), and `admin_harness.run_f07_drill_sequence` passed (authority
+    change rejected, ambiguous commit after `downstream_commits=1`, ambiguous
+    commit before `downstream_commits=0`, dispatch cutoff `delay_fired=1` /
+    `downstream_commits=0`, clean rollback/drain with zero stranded `CHECKING`
+    state).
+  - **F08:** `82` `pulse_rss` structured log events (`startup` `330 ms` /
+    `111.4 MiB`, `refresh_import` `2,442 ms` / `132.3 MiB`, `refresh_changed`
+    `2.08 s` / `148.0 MiB`, `refresh_unchanged` `1.37–1.58 s` / `148.0 MiB`,
+    `refresh_current` `7–34 ms`, `day_render` `294–459 ms`, max peak RSS
+    `148.0 MiB`); Cloud Monitoring `container/memory/usage` p99 `27` points,
+    max `141.06 MiB` (27.5% of `512 MiB`).
+- **Run 3B (`F10a` — PITR clone & copy-forward recovery) — PASS:**
+  - Single Cloud Build (`e2-medium`, `CLOUD_LOGGING_ONLY`, `2m03s`, pinned
+    image digest).
+  - Source service (`PULSE_DEPLOYMENT_MODE=standard`) ingested baseline plus
+    live UI pin and deleted gen-2 tombstone (`3` old-epoch receipts), captured
+    pre-recovery note inventory digest, then fenced (source Cloud Run service
+    deleted, source DB-conditioned IAM removed, `404` confirmed).
+  - Named Firestore PITR clone completed into a distinct reserved database in
+    the same project; `admin_recovery.py` copy-forward copied verified cache
+    bytes into a fresh epoch namespace, migrated live pin plus gen-2 tombstone
+    with zero old receipts, installed `RECOVERY_LOCKED` via CAS, and reopened
+    via owner-approved admin reopen to `UNVERIFIED` with no lease.
+  - Recovery service (`PULSE_DEPLOYMENT_MODE=recovery`, Direct IAP) verified
+    unauthenticated `302` redirect, promoted cleanly on first owner session
+    (`state=AUTHORIZED`, `classification=SUCCESS`, `content_status=METADATA_ONLY`,
+    `inventory_digest_matches=true`, `new_epoch_receipts=0`), and confirmed
+    exact live pin plus empty tombstoned interval in browser UI with zero
+    warning.
+  - Telemetry: source `8` `pulse_rss` events (max `127.1 MiB`, Monitoring p99
+    `10` points, max `141.06 MiB`); recovery `7` `pulse_rss` events (max
+    `135.7 MiB`, Monitoring p99 `4` points, max `141.06 MiB`).
+- **Interim billing & teardown verification (2026-12-26):**
+  - Interim owner-observed gross MTD during Run 3A/3B: `$0.07` (zero `$1.00`
+    alert fired; 24–48h billing lag still applies).
+  - Full teardown and independent readback verified after both Run 3A and Run
+    3B: temporary Cloud Run services, named Firestore databases, runtime and
+    Cloud Build staging GCS buckets (soft-delete `0s`), Secret Manager secrets,
+    Artifact Registry repositories, and ongoing Cloud Builds all read back
+    empty (`[]`); project IAM matched exact baseline bindings (build SA
+    `roles/logging.logWriter` and owner retained); drive-reader SA IAM policy
+    empty; disposable synthetic Drive copy moved to Trash (Trash not emptied);
+    original synthetic Drive fixture verified intact (unchanged size, modified
+    time, non-public ACL, and SHA-256).
+- **Remaining open gates (required before genuine-household / production
+  authorization):** `F04` rclone continuity (or revised source contract
+  confirmation), deferred `F06` fault subtests (`run_lost_upload_ack_drill` /
+  abandoned reservation) if required, `F09` real iPhone Safari portrait
+  Wi-Fi/cellular and lifecycle checks, `F10b / Run 3C` scheduled daily native
+  backup and exact backup restore, `F11` final 24–48h lagged gross billing
+  review, and `F12` local genuine pin/key state location or owner-confirmed
+  absence.
